@@ -48,5 +48,7 @@ df = get_sentiweb(indicator=3, geo="PAY")
 # print(pics.tail(10))
 
 df = df[["inc100_low", "inc100", "inc100_up", "date", "week"]]
+colonnes_a_imputer = ["inc100_low", "inc100", "inc100_up", "date", "week"]
+df[colonnes_a_imputer] = df[colonnes_a_imputer].interpolate(method= "linear")
 print(df)
-df.to_csv("sentiweb_syndromes_grippaux_PAY.csv", index=False)
+df.to_csv("data/incidence-sd-grippal.csv", index=False)
