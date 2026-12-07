@@ -25,28 +25,28 @@ def get_sentiweb(indicator=3, geo="PAY", source="rs", span="all"):
 # ind = requests.get(f"{BASE}/indicators", timeout=60).json()
 
 df = get_sentiweb(indicator=3, geo="PAY")
-df.to_csv("sentiweb_syndromes_grippaux_PAY.csv", index=False)
 
 # --- Série temporelle hebdomadaire nationale ---
-ts = (df.set_index("date")["inc100"]          # incidence pour 100 000 hab.
-        .asfreq("W-MON"))                      # rend les semaines manquantes visibles (NaN)
-print(ts.isna().sum(), "semaines manquantes")
-print(ts.describe())
+# ts = (df.set_index("date")["inc100"]          # incidence pour 100 000 hab.
+#         .asfreq("W-MON"))                      # rend les semaines manquantes visibles (NaN)
+# print(ts.isna().sum(), "semaines manquantes")
+# print(ts.describe())
 
-# --- Exemple d'analyse : décomposition STL (saisonnalité annuelle ~52 semaines) ---
-from statsmodels.tsa.seasonal import STL
-import matplotlib.pyplot as plt
+# # --- Exemple d'analyse : décomposition STL (saisonnalité annuelle ~52 semaines) ---
+# from statsmodels.tsa.seasonal import STL
+# import matplotlib.pyplot as plt
 
-ts_f = ts.interpolate(limit=4)                 # comble les petits trous seulement
-ts_f = ts_f.loc[ts_f.first_valid_index():ts_f.last_valid_index()]
-res = STL(ts_f, period=52, robust=True).fit()
-res.plot(); plt.tight_layout(); plt.show()
+# ts_f = ts.interpolate(limit=4)                 # comble les petits trous seulement
+# ts_f = ts_f.loc[ts_f.first_valid_index():ts_f.last_valid_index()]
+# res = STL(ts_f, period=52, robust=True).fit()
+# res.plot(); plt.tight_layout(); plt.show()
 
-# --- Pic épidémique par saison (saison = semaine 35 -> semaine 34) ---
-s = df.set_index("date")["inc100"]
-saison = (s.index - pd.Timedelta(weeks=34)).year
-pics = s.groupby(saison).agg(pic="max", semaine_pic="idxmax")
-print(pics.tail(10))
+# # --- Pic épidémique par saison (saison = semaine 35 -> semaine 34) ---
+# s = df.set_index("date")["inc100"]
+# saison = (s.index - pd.Timedelta(weeks=34)).year
+# pics = s.groupby(saison).agg(pic="max", semaine_pic="idxmax")
+# print(pics.tail(10))
 
-
+df = df[["inc100_low", "inc100", "inc100_up", "date", "week"]]
 print(df)
+df.to_csv("sentiweb_syndromes_grippaux_PAY.csv", index=False)
