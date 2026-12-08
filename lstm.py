@@ -1,10 +1,6 @@
 import pandas as pd
 import numpy as np
 import tensorflow as tf
-import matplotlib.pyplot as plt
-import pandas as pd
-import numpy as np
-import tensorflow as tf
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import LSTM, Dense, Dropout
 from tensorflow.keras.callbacks import EarlyStopping
@@ -13,7 +9,7 @@ from sklearn.metrics import mean_squared_error
 from sklearn.metrics import r2_score
 
 SEQ_LENGTH = 4
-FORECAST_HORIZON = 1
+FORECAST_HORIZON = 4
 EPOCHS = 500
 
 np.random.seed(1)
@@ -22,7 +18,12 @@ tf.random.set_seed(1)
 
 df = pd.read_csv("data/incidence-sd-grippal.csv",index_col=[0])
 df.dropna(inplace=True)
-data = df["inc100"].to_list()
+data = np.array(df["inc100"].to_list())
+
+# Normalisation
+data_mean = data.mean()
+data_std = data.std()
+data = (data - data_mean) / data_std
 
 
 def build_data_seq(data, seq_length: int, forecast_horizon: int = 1):
@@ -75,16 +76,21 @@ plt.plot(history.history["val_loss"], label="val_loss")
 plt.legend()
 plt.show()
 
-# One-step forecast using true targets
+# Multi-step forecast
 yhat = model.predict(X_test)
-yhat = yhat[:,0]
 
-print("MSE", mean_squared_error(y_test, yhat))
-print("R2", r2_score(y_test, yhat))
-
-plt.plot(y_test, label="y")
-plt.plot(yhat, label="yhat", color="green")
-plt.title("LSTM Predictions")
-plt.legend()
+# Plot predictions for each horizon
+fig, axes = plt.subplots(FORECAST_HORIZON, 1, figsize=(12, 3 * FORECAST_HORIZON), sharex=True)
+if FORECAST_HORIZON == 1:
+    axes = [axes]
+for h in range(FORECAST_HORIZON):
+    ax = axes[h]
+    mse_h = mean_squared_error(y_test[:, h], yhat[:, h])
+    r2_h = r2_score(y_test[:, h], yhat[:, h])
+    ax.plot(y_test[:, h] * data_std + data_mean, label="y")
+    ax.plot(yhat[:, h] * data_std + data_mean, label="yhat", color="green")
+    ax.set_title(f"h={h+1}  —  MSE={mse_h:.2f}  |  R²={r2_h:.3f}")
+    ax.legend(loc="upper right")
+plt.tight_layout()
 plt.show()
 

@@ -10,7 +10,7 @@ from sklearn.metrics import r2_score
 
 
 SEQ_LENGTH = 4
-FORECAST_HORIZON = 1
+FORECAST_HORIZON = 4
 EPOCHS = 500
 
 np.random.seed(1)
@@ -18,15 +18,12 @@ tf.random.set_seed(1)
 
 df = pd.read_csv("data/incidence-sd-grippal.csv",index_col=[0])
 df.dropna(inplace=True)
-data = df["inc100"].to_list()
+data = np.array(df["inc100"].to_list())
 
-def make_windows(data, L=60, h=1):
-    X, y = [], []
-    for t in range(L, len(data) - h + 1):
-        X.append(data[t-L:t])
-        y.append(data[t+h-1])
-    X = np.array(X)[..., None]
-    return X, np.array(y)
+# Normalisation
+data_mean = data.mean()
+data_std = data.std()
+data = (data - data_mean) / data_std
 
 def build_data_seq(data, seq_length: int, forecast_horizon: int = 1):
     X = []
@@ -37,9 +34,6 @@ def build_data_seq(data, seq_length: int, forecast_horizon: int = 1):
     return X, y
 
 X, y = build_data_seq(data, seq_length=SEQ_LENGTH, forecast_horizon=FORECAST_HORIZON)
-print(pd.DataFrame(data))
-print(pd.DataFrame(X))
-print(pd.DataFrame(y))
 
 
 # check
@@ -81,15 +75,18 @@ plt.plot(history.history["val_loss"], label="val_loss")
 plt.legend()
 plt.show()
 
-# One-step forecast using true targets
+# Multi-step forecast
 yhat = model.predict(X_test)
-yhat = yhat[:,0]
 
-print("MSE", mean_squared_error(y_test, yhat))
-print("R2", r2_score(y_test, yhat))
-
-plt.plot(y_test, label="y")
-plt.plot(yhat, label="yhat", color="red")
-plt.title("RNN Predictions")
-plt.legend()
+# Plot predictions for each horizon
+fig, axes = plt.subplots(FORECAST_HORIZON, 1, figsize=(12, 3 * FORECAST_HORIZON), sharex=True)
+for h in range(FORECAST_HORIZON):
+    ax = axes[h]
+    mse_h = mean_squared_error(y_test[:, h], yhat[:, h])
+    r2_h = r2_score(y_test[:, h], yhat[:, h])
+    ax.plot(y_test[:, h] * data_std + data_mean, label="y")
+    ax.plot(yhat[:, h] * data_std + data_mean, label="yhat", color="red")
+    ax.set_title(f"h={h+1}  —  MSE={mse_h:.2f}  |  R²={r2_h:.3f}")
+    ax.legend(loc="upper right")
+plt.tight_layout()
 plt.show()
