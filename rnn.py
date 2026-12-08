@@ -82,10 +82,12 @@ yhat = model.predict(X_test)
 fig, axes = plt.subplots(FORECAST_HORIZON, 1, figsize=(12, 3 * FORECAST_HORIZON), sharex=True)
 for h in range(FORECAST_HORIZON):
     ax = axes[h]
-    mse_h = mean_squared_error(y_test[:, h], yhat[:, h])
-    r2_h = r2_score(y_test[:, h], yhat[:, h])
-    ax.plot(y_test[:, h] * data_std + data_mean, label="y")
-    ax.plot(yhat[:, h] * data_std + data_mean, label="yhat", color="red")
+    yt = y_test[:, h] * data_std + data_mean
+    yp = yhat[:, h] * data_std + data_mean
+    mse_h = mean_squared_error(yt, yp)
+    r2_h = r2_score(yt, yp)
+    ax.plot(yt, label="y")
+    ax.plot(yp, label="yhat", color="red")
     ax.set_title(f"h={h+1}  —  MSE={mse_h:.2f}  |  R²={r2_h:.3f}")
     ax.legend(loc="upper right")
 plt.tight_layout()
