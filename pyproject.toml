@@ -15,6 +15,7 @@ dependencies = [
     "statsmodels>=0.15.0",
     "tensorflow>=2.22.0",
     "chronos-forecasting>=1.4.0",
+    "lightgbm>=4.7.0",
 ]
 
 [project.scripts]
