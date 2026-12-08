@@ -49,9 +49,15 @@ EXCLUDE = ["inc100_low", "inc100_up"]
 SPLIT_DATE = pd.Timestamp("2025-01-15") #CutOff Date Chronos 3
 
 SEQ_LENGTH = 4
+LSTM_REF_SEQ_LENGTH = 52
+
 RNN_LSTM_HORIZONS = [1, 2, 3, 4]
 EPOCHS = 500
-CHRONOS_PRED_LEN = 52
+CHRONOS_PRED_LEN = 12
+
+POST_COVID_DATE = pd.Timestamp("2022-01-01")
+LSTM_SEQ_LENGTHS = [4, 8, 12, 26, 52]
+SELECTION_METRIC = "RMSE"  # Parmis "RMSE", "MAE" ou "R2"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -76,7 +82,7 @@ def df_to_html(df):
 # 0. Chargement des donnees
 # ---------------------------------------------------------------------------
 
-# Dans la section 0. Chargement des donnees (vers la ligne 71) :
+# Dans la section 0. Chargement des donnees :
 print("Chargement des donnees...")
 ful_data = pd.read_csv(DATA_PATH)
 ful_data["date"] = pd.to_datetime(ful_data["date"])
@@ -85,6 +91,9 @@ data_raw = np.array(ful_data["inc100"].to_list())
 
 # Indice du premier point strictement apres le 15 janvier 2025
 split_idx = int((ful_data["date"] <= SPLIT_DATE).sum())
+
+# Indice post-COVID
+start_2022_idx = int((ful_data["date"] < POST_COVID_DATE).sum())
 
 # Ratio equivalent pour les classes de timeseries.py
 TRAIN_RATIO = split_idx / len(ful_data)
@@ -196,15 +205,22 @@ def build_lstm_model(input_shape, forecast_horizon):
     return model
 
 
-def train_nn_model(builder, data, seq_length, forecast_horizon, epochs=EPOCHS):
+def train_nn_model(builder, raw_series, seq_length, forecast_horizon, split_idx, start_idx=0, epochs=EPOCHS):
     np.random.seed(1)
     tf.random.set_seed(1)
-    X, y = build_data_seq(data, seq_length, forecast_horizon)
+
+    # Normalisation calculee uniquement sur la fenetre d'entrainement
+    train_slice = raw_series[start_idx:split_idx]
+    mean_val = train_slice.mean()
+    std_val = train_slice.std()
+    data_sub_norm = (raw_series[start_idx:] - mean_val) / std_val
+
+    X, y = build_data_seq(data_sub_norm, seq_length, forecast_horizon)
     X = X.reshape(-1, seq_length, 1)
 
-    # Premier indice de sequence dont la cible demarre a split_idx (> 2025-01-15)
-    test_start = split_idx - seq_length
-    # Evite que les dernieres cibles d'entrainement debordent sur > 2025-01-15 quand h > 1
+    # Decoupage cale sur split_idx (> 2025-01-15) quel que soit start_idx ou seq_length
+    local_split = split_idx - start_idx
+    test_start = local_split - seq_length
     train_end = test_start - forecast_horizon + 1
 
     X_train, X_test = X[:train_end], X[test_start:]
@@ -215,7 +231,11 @@ def train_nn_model(builder, data, seq_length, forecast_horizon, epochs=EPOCHS):
     history = model.fit(X_train, y_train, epochs=epochs, batch_size=32,
                         validation_split=0.2, callbacks=[es], verbose=0)
     yhat = model.predict(X_test, verbose=0)
-    return y_test, yhat, history
+
+    # Retour direct des valeurs denormalisees (echelle inc100)
+    y_test_real = y_test * std_val + mean_val
+    yhat_real = yhat * std_val + mean_val
+    return y_test_real, yhat_real, history
 
 
 rnn_results = {}
@@ -223,11 +243,15 @@ lstm_results = {}
 
 for h in RNN_LSTM_HORIZONS:
     print(f"  RNN  h={h}...")
-    y_test_rnn, yhat_rnn, hist_rnn = train_nn_model(build_rnn_model, data_norm, SEQ_LENGTH, h, split_idx)
+    y_test_rnn, yhat_rnn, hist_rnn = train_nn_model(
+        build_rnn_model, data_raw, SEQ_LENGTH, h, split_idx, start_idx=0
+    )
     rnn_results[h] = (y_test_rnn, yhat_rnn, hist_rnn)
 
     print(f"  LSTM h={h}...")
-    y_test_lstm, yhat_lstm, hist_lstm = train_nn_model(build_lstm_model, data_norm, SEQ_LENGTH, h, split_idx)
+    y_test_lstm, yhat_lstm, hist_lstm = train_nn_model(
+        build_lstm_model, data_raw, LSTM_REF_SEQ_LENGTH, h, split_idx, start_idx=start_2022_idx
+    )
     lstm_results[h] = (y_test_lstm, yhat_lstm, hist_lstm)
 
 # Tableau de performances RNN / LSTM par horizon
@@ -237,8 +261,10 @@ lstm_perf_rows = []
 for h in RNN_LSTM_HORIZONS:
     for name, results, rows in [("RNN", rnn_results, rnn_perf_rows), ("LSTM", lstm_results, lstm_perf_rows)]:
         y_test, yhat, _ = results[h]
-        yt = y_test[:, h - 1] * data_std + data_mean
-        yp = yhat[:, h - 1] * data_std + data_mean
+
+        yt = y_test[:, h - 1]
+        yp = yhat[:, h - 1]
+
         rows.append({
             "Horizon": f"h={h}",
             "RMSE": float(np.sqrt(mean_squared_error(yt, yp))),
@@ -257,8 +283,10 @@ if len(RNN_LSTM_HORIZONS) == 1:
 for i, h in enumerate(RNN_LSTM_HORIZONS):
     ax = axes[i]
     y_test, yhat, _ = rnn_results[h]
-    yt = y_test[:, h - 1] * data_std + data_mean
-    yp = yhat[:, h - 1] * data_std + data_mean
+
+    yt = y_test[:, h - 1]
+    yp = yhat[:, h - 1]
+
     mse_h = mean_squared_error(yt, yp)
     r2_h = r2_score(yt, yp)
     ax.plot(yt, label="Observe", color="#1f77b4")
@@ -277,8 +305,10 @@ if len(RNN_LSTM_HORIZONS) == 1:
 for i, h in enumerate(RNN_LSTM_HORIZONS):
     ax = axes[i]
     y_test, yhat, _ = lstm_results[h]
-    yt = y_test[:, h - 1] * data_std + data_mean
-    yp = yhat[:, h - 1] * data_std + data_mean
+
+    yt = y_test[:, h - 1]
+    yp = yhat[:, h - 1]
+
     mse_h = mean_squared_error(yt, yp)
     r2_h = r2_score(yt, yp)
     ax.plot(yt, label="Observe", color="#1f77b4")
@@ -288,6 +318,86 @@ for i, h in enumerate(RNN_LSTM_HORIZONS):
     ax.grid(True, alpha=0.3)
 plt.tight_layout()
 fig_lstm_hz = fig_to_base64(fig_lstm_horizons)
+
+# ---------------------------------------------------------------------------
+# 3bis. Benchmark LSTM : Seq_Length x Dataset (Complet vs Post-COVID 2022)
+# ---------------------------------------------------------------------------
+print("Benchmark LSTM (Seq_Length & Datasets)...")
+
+datasets_lstm = {
+    "Complet (1984-2025)": 0,
+    "Post-COVID (2022-2025)": start_2022_idx,
+}
+
+lstm_exp_rows = []
+lstm_exp_preds = {}
+
+for ds_name, start_idx in datasets_lstm.items():
+    for seq_len in LSTM_SEQ_LENGTHS:
+        print(f"  LSTM | {ds_name} | seq_length={seq_len}...")
+        y_test_exp, yhat_exp, _ = train_nn_model(
+            build_lstm_model,
+            data_raw,
+            seq_length=seq_len,
+            forecast_horizon=FORECAST_HORIZON,
+            split_idx=split_idx,
+            start_idx=start_idx,
+        )
+        yt = y_test_exp[:, FORECAST_HORIZON - 1]
+        yp = yhat_exp[:, FORECAST_HORIZON - 1]
+
+        rmse = float(np.sqrt(mean_squared_error(yt, yp)))
+        mae = float(mean_absolute_error(yt, yp))
+        r2 = float(r2_score(yt, yp))
+
+        lstm_exp_rows.append({
+            "Dataset": ds_name,
+            "Seq_Length": seq_len,
+            "RMSE": rmse,
+            "MAE": mae,
+            "R2": r2,
+        })
+        lstm_exp_preds[(ds_name, seq_len)] = (yt, yp)
+
+df_lstm_exp = pd.DataFrame(lstm_exp_rows)
+
+# Selection automatique du meilleur modele selon SELECTION_METRIC
+ascending = SELECTION_METRIC in ["RMSE", "MAE"]
+df_lstm_exp_sorted = df_lstm_exp.sort_values(by=SELECTION_METRIC, ascending=ascending).reset_index(drop=True)
+best_lstm_cfg = df_lstm_exp_sorted.iloc[0]
+best_ds = best_lstm_cfg["Dataset"]
+best_seq = int(best_lstm_cfg["Seq_Length"])
+yt_best, yp_best = lstm_exp_preds[(best_ds, best_seq)]
+
+print(f"  -> Meilleur LSTM : {best_ds}, seq_length={best_seq} ({SELECTION_METRIC}={best_lstm_cfg[SELECTION_METRIC]:.4f})")
+
+fig_exp, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5))
+
+# Panneau 1 : Metrique en fonction de seq_length pour chaque dataset
+for ds_name in datasets_lstm.keys():
+    sub = df_lstm_exp[df_lstm_exp["Dataset"] == ds_name].sort_values("Seq_Length")
+    ax1.plot(sub["Seq_Length"], sub[SELECTION_METRIC], marker="o", linewidth=2, label=ds_name)
+
+ax1.set_title(f"LSTM — {SELECTION_METRIC} selon Seq_Length (H={FORECAST_HORIZON})")
+ax1.set_xlabel("Seq_Length (semaines)")
+ax1.set_ylabel(SELECTION_METRIC)
+ax1.set_xticks(LSTM_SEQ_LENGTHS)
+ax1.legend()
+ax1.grid(True, alpha=0.3)
+
+# Panneau 2 : Predictions du meilleur modele sur le jeu de test (> 2025-01-15)
+eval_dates = ful_data["date"].iloc[split_idx + FORECAST_HORIZON - 1 : split_idx + FORECAST_HORIZON - 1 + len(yt_best)]
+ax2.plot(eval_dates, yt_best, color="black", linewidth=1.3, label="Observe (test)")
+ax2.plot(eval_dates, yp_best, color="green", linewidth=1.6, linestyle="--",
+         label=f"Meilleur LSTM ({best_ds}, L={best_seq})")
+ax2.set_title(f"Meilleur modele selectionne ({SELECTION_METRIC}={best_lstm_cfg[SELECTION_METRIC]:.2f})")
+ax2.set_xlabel("Date")
+ax2.set_ylabel("Incidence / 100 000 hab.")
+ax2.legend()
+ax2.grid(True, alpha=0.3)
+
+plt.tight_layout()
+fig_lstm_benchmark = fig_to_base64(fig_exp)
 
 # ---------------------------------------------------------------------------
 # 4. Chronos-3 (via sous-processus pour eviter conflit TF/PyTorch)
@@ -423,27 +533,22 @@ if chronos_ok and chronos_test_preds is not None:
     fig_chronos_hz = fig_to_base64(fig_tmp)
 
 # ---------------------------------------------------------------------------
-# 5. Figure comparative RNN / LSTM / Chronos-3
+# 5. Figure comparative LSTM / Chronos-3
 # ---------------------------------------------------------------------------
-print("Figure comparative RNN / LSTM / Chronos...")
+print("Figure comparative LSTM / Chronos...")
 
 mask_2025 = (dates_hist >= "2025-01-01").values
 dates_2025 = dates_hist[mask_2025].values
 data_2025 = data_raw[mask_2025]
 
-# RNN/LSTM: predictions sur la zone test (20% dernier)
-_, yhat_rnn_h4, _ = rnn_results[FORECAST_HORIZON]
-_, yhat_lstm_h4, _ = lstm_results[FORECAST_HORIZON]
-y_test_h4 = rnn_results[FORECAST_HORIZON][0]
+# LSTM de reference : predictions sur la zone test (> 2025-01-15)
+y_test_h4, yhat_lstm_h4, _ = lstm_results[FORECAST_HORIZON]
 
-
-train_size_nn = split_idx - SEQ_LENGTH
-test_start_idx = train_size_nn + SEQ_LENGTH + FORECAST_HORIZON - 1
+test_start_idx = split_idx + FORECAST_HORIZON - 1
 test_dates = dates_hist.iloc[test_start_idx:test_start_idx + len(y_test_h4)].values
 
-yt_real = y_test_h4[:, FORECAST_HORIZON - 1] * data_std + data_mean
-rnn_pred = yhat_rnn_h4[:, FORECAST_HORIZON - 1] * data_std + data_mean
-lstm_pred = yhat_lstm_h4[:, FORECAST_HORIZON - 1] * data_std + data_mean
+yt_real = y_test_h4[:, FORECAST_HORIZON - 1]
+lstm_pred = yhat_lstm_h4[:, FORECAST_HORIZON - 1]
 
 fig, ax = plt.subplots(figsize=(15, 6))
 
@@ -455,17 +560,16 @@ if chronos_ok:
     ax.plot(dates_forecast, chronos_median, color="blue", linewidth=1.5, label="Chronos-3 (mediane)")
     ax.fill_between(dates_forecast, chronos_low, chronos_high, alpha=0.15, color="blue", label="Chronos IC 10%-90%")
 
-# RNN et LSTM sur la zone test (partie recente depuis 2025)
-mask_test_2025 = test_dates >= np.datetime64("2025-01-01")
+# LSTM de reference sur la zone test
+mask_test_2025 = test_dates > np.datetime64(SPLIT_DATE)
 if mask_test_2025.any():
-    ax.plot(test_dates[mask_test_2025], rnn_pred[mask_test_2025],
-            color="red", linewidth=1.5, linestyle="--", label=f"RNN (h={FORECAST_HORIZON})")
     ax.plot(test_dates[mask_test_2025], lstm_pred[mask_test_2025],
-            color="green", linewidth=1.5, linestyle="-.", label=f"LSTM (h={FORECAST_HORIZON})")
+            color="green", linewidth=1.5, linestyle="-.",
+            label=f"LSTM Post-COVID L={LSTM_REF_SEQ_LENGTH} (h={FORECAST_HORIZON})")
     ax.plot(test_dates[mask_test_2025], yt_real[mask_test_2025],
             color="black", linewidth=1, alpha=0.7, label="Observe (test)")
 
-ax.set_title("Comparaison RNN / LSTM / Chronos-3 — Prevision grippe")
+ax.set_title("Comparaison LSTM / Chronos-3 — Prevision grippe")
 ax.set_xlabel("Date")
 ax.set_ylabel("Incidence / 100 000 hab.")
 ax.legend(loc="upper left")
@@ -557,6 +661,27 @@ else:
 <div class="section">
 <h2>4. Chronos-3 (modele pre-entraine)</h2>
 <p><em>Chronos-3 n'a pas pu etre execute dans cet environnement.</em></p>
+</div>
+"""
+lstm_benchmark_section = f"""
+<div class="section">
+<h2>3bis. Optimisation LSTM : impact de Seq_Length et de la periode d'entrainement</h2>
+<p>Comparaison des performances du modele LSTM (horizon <b>H={FORECAST_HORIZON}</b>) pour differentes
+longueurs de sequence (<code>{LSTM_SEQ_LENGTHS}</code>) sur deux jeux d'entrainement :
+l'historique complet (1984-2025) et la periode post-COVID (a partir du {POST_COVID_DATE.strftime('%d/%m/%Y')}).
+Tous les modeles sont evalues sur la meme periode de test (post-{SPLIT_DATE.strftime('%d/%m/%Y')}).</p>
+
+<div class="highlight">
+<b>Modele selectionne (critere : {SELECTION_METRIC}) :</b>
+Dataset <b>{best_ds}</b> avec <code>seq_length = {best_seq}</code>
+(RMSE = {best_lstm_cfg['RMSE']:.4f} | MAE = {best_lstm_cfg['MAE']:.4f} | R2 = {best_lstm_cfg['R2']:.4f}).
+</div>
+
+<h3>Tableau comparatif (trie par {SELECTION_METRIC})</h3>
+{df_to_html(df_lstm_exp_sorted.set_index(["Dataset", "Seq_Length"]))}
+
+<h3>Analyse visuelle et predictions du meilleur modele</h3>
+{img_tag(fig_lstm_benchmark)}
 </div>
 """
 
@@ -678,8 +803,10 @@ issue du reseau Sentinelles ({len(ful_data)} semaines, de {ful_data["date"].iloc
 
 <div class="section">
 <h2>3. Reseaux de neurones recurrents</h2>
-<p>RNN et LSTM entraines avec <code>seq_length={SEQ_LENGTH}</code>, sur les memes donnees normalisees.
-Evaluation sur les 20% de test pour les horizons h=1 a h={max(RNN_LSTM_HORIZONS)}.</p>
+<p>RNN entraine sur tout l'historique avec <code>seq_length={SEQ_LENGTH}</code> et LSTM de reference
+entraine sur la periode post-COVID (a partir du {POST_COVID_DATE.strftime('%d/%m/%Y')}) avec
+<code>seq_length={LSTM_REF_SEQ_LENGTH}</code>. Evaluation post-{SPLIT_DATE.strftime('%d/%m/%Y')}
+pour les horizons h=1 a h={max(RNN_LSTM_HORIZONS)}.</p>
 
 <div class="side-by-side">
 <div>
@@ -699,16 +826,18 @@ Evaluation sur les 20% de test pour les horizons h=1 a h={max(RNN_LSTM_HORIZONS)
 {img_tag(fig_lstm_hz)}
 </div>
 
+{lstm_benchmark_section}
+
 {chronos_section}
 
 <div class="section">
-<h2>5. Comparaison finale : RNN / LSTM / Chronos-3</h2>
-<p>Superposition des predictions de chaque modele sur la zone recente pour comparaison directe.</p>
+<h2>5. Comparaison finale : LSTM / Chronos-3</h2>
+<p>Superposition des predictions du modele LSTM de reference et de Chronos-3 sur la zone recente pour comparaison directe.</p>
 {img_tag(fig_comparison)}
 
 <div class="highlight">
-Les modeles RNN et LSTM sont evalues en mode test sur les donnees historiques,
-tandis que Chronos-3 genere des previsions futures au-dela de la serie observee.
+Le modele LSTM de reference (entraine sur la periode post-COVID avec une fenetre de 52 semaines) est evalue
+en mode test sur les donnees historiques, tandis que Chronos-3 genere des previsions futures au-dela de la serie observee.
 La zone commune (2025) permet une comparaison visuelle directe.
 </div>
 </div>
