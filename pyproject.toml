@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 authors = [
-    { name = "Kornog-XLR", email = "nicolas.stephan2024@gmail.com" }
+    { name = "Kornog-XLR", email = "nicolas.stephan2024@gmail.com" },
+    { name = "Dara Chean", email = "dara.chean@aphp.fr" },
+    { name = "Adrien Albaladejo", email = "adrien.albaladejo@chu-rennes.fr" }
 ]
 requires-python = ">=3.14"
 dependencies = [
@@ -16,6 +18,7 @@ dependencies = [
     "tensorflow>=2.22.0",
     "chronos-forecasting>=1.4.0",
     "lightgbm>=4.7.0",
+    "timestral",
 ]
 
 [project.scripts]
@@ -24,3 +27,6 @@ epidemic-time-series = "epidemic_time_series:main"
 [build-system]
 requires = ["uv_build>=0.12.14,<0.13.0"]
 build-backend = "uv_build"
+
+[tool.uv.sources]
+timestral = { git = "https://github.com/mistralai/timestral.git", rev = "a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff" }
