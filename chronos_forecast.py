@@ -12,6 +12,7 @@ df.dropna(inplace=True)
 data = np.array(df["inc100"].to_list())
 
 FORECAST_HORIZON = 4
+CUTOFF_DATE = pd.Timestamp("2025-01-15")  # Date de fin d'entrainement de Chronos-3
 
 # --- Evaluation sur la partie test (meme split 80/20 que RNN/LSTM) ---
 train_size = int(len(data) * 0.8)

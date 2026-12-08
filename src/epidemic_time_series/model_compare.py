@@ -20,14 +20,14 @@ HORIZONS = [1, 2, 4, 8]
 MAX_HORIZON = max(HORIZONS)          # 8 semaines
 SEQ_LENGTH = 4                       # Comme dans lstm.py (extrapolation locale robuste)
 CONTEXT_LENGTH = 512                 # ~10 ans de contexte passé arrêté à t-1 pour Chronos
-CUTOFF_DATE = pd.Timestamp("2025-01-15")     # Date de coupure connaissance Chronos-3
+CUTOFF_DATE = pd.Timestamp("2025-01-15")     # Date de fin d'entrainement de Chronos-3
 POST_COVID_DATE = pd.Timestamp("2022-01-01") # Début du régime post-COVID
 EPOCHS = 300
 BATCH_SIZE = 32
 
+torch.manual_seed(1)
 np.random.seed(1)
 tf.random.set_seed(1)
-torch.manual_seed(1)
 
 # ==============================================================================
 # 2. CHARGEMENT ET REPÉRAGE DES DATES PIVOTS
