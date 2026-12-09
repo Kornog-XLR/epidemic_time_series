@@ -6,8 +6,11 @@ evaluation and the weekly dashboard compute exactly the same quantities.
 The file grows with the notebooks. Current content:
     1. Data access and preparation
     2. Epidemic threshold (Serfling periodic regression) and epidemic phases
-    3. Forecasting models (Chronos-3, Timestral)
+    3. Forecasting models (Chronos-3, Timestral, SARIMA) and week-by-week replay
     4. From quantile forecasts to the probability of the epidemic phase
+    5. Historical frequency (main comparator)
+    6. Scores
+    7. Spatial autocorrelation between regions (Moran's I)
 """
 from __future__ import annotations
 
@@ -94,6 +97,11 @@ def season_of(dates):
 def season_start(season):
     """Monday of ISO week 35 of the starting year of the season."""
     return pd.Timestamp(dt.date.fromisocalendar(int(season), SEASON_START_WEEK, 1))
+
+
+def iso_label(season, wos):
+    """ISO week (e.g. 'S53') of a given rank in a given season; correct for 53-week years."""
+    return f"S{(season_start(season) + pd.Timedelta(weeks=int(wos))).isocalendar()[1]:02d}"
 
 
 def week_of_season(dates):
@@ -374,6 +382,52 @@ class TimestralModel:
         return np.sort(np.stack(q, axis=1), axis=1)                                      # (horizon, 21)
 
 
+class SarimaModel:
+    """SARIMA (1,0,1)(1,0,0)52 with a constant, on log(incidence + 1): classical comparator.
+
+    Parameters are estimated once on `train` (history before the evaluated seasons) and then
+    frozen; at each origin the model is updated with the new observations, not re-estimated.
+    seasonal_order and trend are changed only in a sensitivity analysis.
+    """
+    name = "sarima"
+
+    def __init__(self, train, seasonal_order=(1, 0, 0, 52), trend="c"):
+        from statsmodels.tsa.statespace.sarimax import SARIMAX
+        self.fit = SARIMAX(np.log1p(np.asarray(train, dtype=float)), order=(1, 0, 1),
+                           seasonal_order=seasonal_order, trend=trend).fit(disp=False)
+
+    def predict(self, context, horizon):
+        fc = self.fit.apply(np.log1p(np.asarray(context, dtype=float))).get_forecast(horizon)
+        z = np.array([NormalDist().inv_cdf(float(level)) for level in Q_LEVELS])
+        q = np.expm1(fc.predicted_mean[:, None] + fc.se_mean[:, None] * z[None, :])
+        return np.sort(np.clip(q, 0, None), axis=1)                                      # (horizon, 21)
+
+
+def replay(load_model, geo_df, origins, cache_path, horizon=16):
+    """Forecasts issued at each origin, using only the data up to that week.
+
+    geo_df must be indexed by date. Forecasts are saved in cache_path (CSV): only the missing
+    origins are computed, and the model is loaded (load_model()) only if there are some.
+    Returns a dict origin -> quantiles (horizon, 21).
+    """
+    cache_path = Path(cache_path)
+    cols = [f"q{level:.2f}" for level in Q_LEVELS]
+    saved = pd.read_csv(cache_path, parse_dates=["origin"]) if cache_path.exists() else pd.DataFrame(columns=["origin"])
+    todo = [t for t in origins if t not in set(saved["origin"])]
+    if todo:
+        model = load_model()
+        new = []
+        for t in todo:
+            q = pd.DataFrame(model.predict(make_context(geo_df, t), horizon), columns=cols).round(2)
+            q.insert(0, "h", range(1, horizon + 1))
+            q.insert(0, "origin", t)
+            new.append(q)
+        saved = pd.concat([x for x in [saved, *new] if len(x)], ignore_index=True).sort_values(["origin", "h"])
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        saved.to_csv(cache_path, index=False, lineterminator=chr(10))
+    return {t: x.sort_values("h")[cols].to_numpy(dtype=float) for t, x in saved.groupby("origin") if t in set(origins)}
+
+
 # =============================================================================
 # 4. From quantile forecasts to the probability of the epidemic phase
 # =============================================================================
@@ -384,7 +438,7 @@ def trajectories(q):
     return np.stack([np.interp(U_LEVELS, Q_LEVELS, np.sort(q[k])) for k in range(q.shape[0])], axis=1)
 
 
-def prob_epidemic(q, t, h, geo_df, threshold):
+def prob_epidemic(q, t, h, geo_df, threshold, first_week=ONSET_FIRST_WEEK):
     """Probability that week t+h belongs to the epidemic phase, from a forecast made at week t.
 
     For each of the 199 trajectories, the observed weeks of the season (up to t) are followed
@@ -409,5 +463,258 @@ def prob_epidemic(q, t, h, geo_df, threshold):
     values = np.where(steps[None, :] <= 0, obs[None, :], paths[:, np.clip(steps - 1, 0, q.shape[0] - 1)])
     with np.errstate(invalid="ignore"):
         above = values > th[None, :]
-    phase = phase_paths(above, onset_allowed(dates))
+    phase = phase_paths(above, onset_allowed(dates, first_week))
     return float(phase[:, -2].mean())
+
+
+def truth_series(ph, last_date):
+    """Observed epidemic phase by date (1/0), NaN when not confirmable yet (last observed week)."""
+    s = ph.set_index("date")["epidemic"].astype(float)
+    s[s.index >= last_date] = np.nan
+    return s
+
+
+def peak_forecast(q, t, geo_df):
+    """Predicted date and height of the season peak (medians over the 199 trajectories).
+
+    The observed part of the season (up to t) is followed by the simulated weeks of the
+    same season; the peak of each trajectory is its maximum.
+    """
+    s = int(season_of([t + pd.Timedelta(weeks=1)])[0])
+    fut = pd.date_range(t + pd.Timedelta(weeks=1), periods=q.shape[0], freq="W-MON")
+    keep = season_of(fut) == s
+    paths = trajectories(q[keep])
+    fut = fut[keep]
+    obs = geo_df.loc[(geo_df.index >= season_start(s)) & (geo_df.index <= t), "inc100"].dropna()
+    obs_max = obs.max() if len(obs) else -np.inf
+    obs_date = obs.idxmax() if len(obs) else None
+    if paths.shape[1] == 0:
+        return obs_date, obs_max
+    fut_max = paths.max(axis=1)
+    idx = paths.argmax(axis=1)
+    dates = [fut[i] if m > obs_max else obs_date for i, m in zip(idx, fut_max)]
+    dates = sorted(d for d in dates if d is not None)
+    heights = np.maximum(fut_max, obs_max)
+    return (dates[len(dates) // 2] if dates else None), float(np.median(heights))
+
+
+# =============================================================================
+# 5. Historical frequency (main comparator)
+# =============================================================================
+def historical_frequency(ph, target_date, n_seasons=10, issued=None):
+    """Share of the n previous seasons (COVID seasons excluded) in which the same week was epidemic.
+
+    ph: observed epidemic phases (epidemic_phases). Weeks are matched by their rank in the season.
+    issued (sensitivity analysis): date of issue of a forecast made before the onset. Only the past
+    seasons whose epidemic had not started either at that point of the season are then counted.
+    """
+    season = int(season_of([target_date])[0])
+    wos = int(week_of_season([target_date])[0])
+    past = training_seasons(ph["season"].unique(), season, n_seasons)
+    if issued is not None:
+        started = ph[ph["epidemic"] & (ph["wos"] <= int(week_of_season([issued])[0]))]["season"].unique()
+        past = [s for s in past if s not in started]
+    x = ph[ph["season"].isin(past) & (ph["wos"] == wos)]
+    return float(x["epidemic"].mean())
+
+
+def historical_curve(geo_df, dates, n_seasons=10, first_season=None):
+    """Same idea for the incidence curve: median incidence of the same week over the n previous seasons.
+
+    geo_df needs the columns season, wos and inc100. first_season: ignore earlier seasons.
+    """
+    available = [s for s in geo_df["season"].unique() if first_season is None or s >= first_season]
+    out = []
+    for date, season, wos in zip(dates, season_of(dates), week_of_season(dates)):
+        past = training_seasons(available, season, n_seasons)
+        out.append(geo_df.loc[geo_df["season"].isin(past) & (geo_df["wos"] == wos), "inc100"].median())
+    return np.array(out, dtype=float)
+
+
+# =============================================================================
+# 6. Scores
+# =============================================================================
+def brier(p, y):
+    """Mean squared difference between the announced probability and the outcome (0/1)."""
+    p = np.asarray(p, dtype=float)
+    y = np.asarray(y, dtype=float)
+    return float(np.mean((p - y) ** 2))
+
+
+def brier_skill(p, p_ref, y):
+    """1 - Brier(model) / Brier(reference). Positive = better than the reference."""
+    b_ref = brier(p_ref, y)
+    return 1.0 - brier(p, y) / b_ref if b_ref > 0 else np.nan
+
+
+def bootstrap_bss(df, col, ref_col, y_col="y", cluster_col="cluster", n_boot=2000, block=4, seed=2026):
+    """95% interval of the Brier skill score.
+
+    Successive weeks are not independent. With at least 5 clusters (region-seasons), whole
+    clusters are resampled; otherwise, blocks of `block` consecutive weeks are resampled.
+    """
+    rng = np.random.default_rng(seed)
+    df = df.reset_index(drop=True)
+    p, pr, y = (df[c].to_numpy(dtype=float) for c in (col, ref_col, y_col))
+    clusters = df[cluster_col].to_numpy()
+    uniq = pd.unique(clusters)
+    vals = []
+    if len(uniq) >= 5:
+        groups = [np.flatnonzero(clusters == c) for c in uniq]
+        for _ in range(n_boot):
+            pick = rng.integers(0, len(groups), size=len(groups))
+            i = np.concatenate([groups[k] for k in pick])
+            vals.append(brier_skill(p[i], pr[i], y[i]))
+    else:
+        n = len(y)
+        b = max(1, min(block, n))
+        for _ in range(n_boot):
+            starts = rng.integers(0, n - b + 1, size=int(np.ceil(n / b)))
+            i = np.concatenate([np.arange(s, s + b) for s in starts])[:n]
+            vals.append(brier_skill(p[i], pr[i], y[i]))
+    vals = np.asarray(vals, dtype=float)
+    vals = vals[np.isfinite(vals)]
+    return (np.percentile(vals, 2.5), np.percentile(vals, 97.5)) if len(vals) else (np.nan, np.nan)
+
+
+def bootstrap_bss_regions(df, col, ref_col, y_col="y", n_boot=2000, block=4, seed=2026):
+    """95% interval of the Brier skill score when several regions are pooled.
+
+    Regions follow the same national wave, so they are kept together: blocks of consecutive
+    weeks of issue, common to all regions, are resampled within each season (circular blocks,
+    so that the first and last weeks are drawn as often as the others).
+    df needs the columns season and origin. The interval is valid for the seasons studied only.
+    """
+    rng = np.random.default_rng(seed)
+    err = pd.DataFrame({"season": df["season"], "origin": df["origin"],
+                        "model": (df[col] - df[y_col]) ** 2, "ref": (df[ref_col] - df[y_col]) ** 2})
+    weekly = err.groupby(["season", "origin"])[["model", "ref"]].sum()
+    total = np.zeros((n_boot, 2))
+    for _, x in weekly.groupby(level="season"):
+        x = x.to_numpy(dtype=float)
+        n = len(x)
+        b = min(block, n)
+        starts = rng.integers(0, n, size=(n_boot, int(np.ceil(n / b))))
+        weeks = ((starts[:, :, None] + np.arange(b)) % n).reshape(n_boot, -1)[:, :n]
+        total += x[weeks].sum(axis=1)
+    total = total[total[:, 1] > 0]
+    return tuple(np.percentile(1 - total[:, 0] / total[:, 1], [2.5, 97.5]))
+
+
+def auc(p, y):
+    """Area under the ROC curve (probability that an epidemic week gets a higher forecast than a non-epidemic one)."""
+    p = np.asarray(p, dtype=float)
+    y = np.asarray(y, dtype=float)
+    pos, neg = p[y == 1], p[y == 0]
+    if len(pos) == 0 or len(neg) == 0:
+        return np.nan
+    return float(np.mean(pos[:, None] > neg[None, :]) + 0.5 * np.mean(pos[:, None] == neg[None, :]))
+
+
+def calibration_table(p, y, n_bins=5, min_count=5):
+    """Mean announced probability vs observed frequency, by probability bin."""
+    p = np.asarray(p, dtype=float)
+    y = np.asarray(y, dtype=float)
+    edges = np.round(np.linspace(0, 1, n_bins + 1), 10)
+    b = np.clip(np.digitize(p, edges) - 1, 0, n_bins - 1)
+    rows = []
+    for k in range(n_bins):
+        m = b == k
+        if m.sum() >= min_count:
+            rows.append({"bin": f"{edges[k]:.1f}-{edges[k + 1]:.1f}", "n": int(m.sum()),
+                         "mean_forecast": p[m].mean(), "observed_frequency": y[m].mean()})
+    return pd.DataFrame(rows)
+
+
+def net_benefit(p, y, pt):
+    """Net benefit of alerting when the probability reaches pt (decision curve analysis).
+
+    NB = true alerts / n - false alerts / n * pt / (1 - pt): a false alert is weighted by the
+    odds of the threshold, i.e. by how much the decision-maker is willing to act for nothing.
+    """
+    p = np.asarray(p, dtype=float)
+    y = np.asarray(y, dtype=float)
+    n = len(y)
+    alert = p >= pt
+    tp = np.sum(alert & (y == 1))
+    fp = np.sum(alert & (y == 0))
+    return tp / n - fp / n * pt / (1 - pt)
+
+
+def decision_curve(df, cols, y_col="y", thresholds=np.round(np.arange(0.05, 0.951, 0.05), 2)):
+    """Net benefit by threshold for each forecast, plus 'always alert' and 'never alert'."""
+    y = df[y_col].to_numpy(dtype=float)
+    prev = y.mean()
+    rows = []
+    for pt in thresholds:
+        r = {"threshold": round(float(pt), 2),
+             "Always alert": prev - (1 - prev) * pt / (1 - pt),
+             "Never alert": 0.0}
+        for c in cols:
+            r[c] = net_benefit(df[c].to_numpy(dtype=float), y, pt)
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
+def qval(q, level):
+    return q[np.isclose(Q_LEVELS, level)][0]
+
+
+def qcol(q, level):
+    return q[:, np.isclose(Q_LEVELS, level)][:, 0]
+
+
+def wis(q, y):
+    """Weighted interval score of a quantile forecast q (21 levels) for the observed value y."""
+    med = np.interp(0.5, Q_LEVELS, q)
+    score, k = 0.5 * abs(y - med), 0
+    for lo in Q_LEVELS[Q_LEVELS < 0.5]:
+        lower, upper = qval(q, lo), qval(q, round(1 - lo, 2))
+        a = 2 * lo
+        score += a / 2 * ((upper - lower) + 2 / a * max(lower - y, 0) + 2 / a * max(y - upper, 0))
+        k += 1
+    return score / (k + 0.5)
+
+
+# =============================================================================
+# 7. Spatial autocorrelation between regions (Moran's I)
+# =============================================================================
+# Regions sharing a border (INSEE codes, mainland France without Corsica)
+NEIGHBOURS = {
+    11: (24, 27, 28, 32, 44),
+    24: (11, 27, 28, 52, 75, 84),
+    27: (11, 24, 44, 84),
+    28: (11, 24, 32, 52, 53),
+    32: (11, 28, 44),
+    44: (11, 27, 32),
+    52: (24, 28, 53, 75),
+    53: (28, 52),
+    75: (24, 52, 76, 84),
+    76: (75, 84, 93),
+    84: (24, 27, 75, 76, 93),
+    93: (76, 84),
+}
+
+
+def moran(maps, weights):
+    """Moran's I of each map. maps: (n_maps, n_regions); weights: rows summing to 1."""
+    z = maps - maps.mean(axis=1, keepdims=True)
+    return ((z @ weights.T) * z).sum(axis=1) / (z ** 2).sum(axis=1)
+
+
+def moran_test(table, n_perm=9999, seed=2026):
+    """Mean Moran's I over several maps (one row per season or week, one column per region).
+
+    Permutation test: the regions are shuffled on the map, in the same way for all rows, so that
+    the dependence between successive weeks is preserved. One-sided p-value (neighbours more alike).
+    """
+    regions = list(table.columns)
+    weights = np.array([[float(b in NEIGHBOURS[a]) for b in regions] for a in regions])
+    weights /= weights.sum(axis=1, keepdims=True)
+    x = table.dropna().to_numpy(dtype=float)
+    x = x[x.std(axis=1) > 0]
+    rng = np.random.default_rng(seed)
+    observed = moran(x, weights).mean()
+    null = np.array([moran(x[:, rng.permutation(len(regions))], weights).mean() for _ in range(n_perm)])
+    return {"maps": len(x), "Moran's I": observed, "expected by chance": -1 / (len(regions) - 1),
+            "p": (1 + np.sum(null >= observed)) / (n_perm + 1)}
