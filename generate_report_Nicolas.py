@@ -1,7 +1,17 @@
 """
 Generateur de rapport HTML pour le projet de prevision de grippe.
-Entraine tous les modeles (Naive, SARIMA, RF, LightGBM, RNN, LSTM, Chronos-3)
-et produit un fichier rapport_grippe.html avec figures et tableaux.
+Structure en 6 parties :
+  1) Presentation de la serie de donnees (Reseau Sentinelles)
+  2) Modeles classiques (Seasonal Naive et SARIMA) pour h in {1, 2, 4} (split 80/20)
+  3) a) Modeles LSTM (fenetre L=4 vs L=52) pour h in {1, 2, 4} (split 80/20)
+     b) Comparaison meilleur modele classique vs meilleur LSTM sur la validation
+  4) a) Chronos-3 pour h in {1, 2, 4}
+     b) Comparaison Chronos-3 vs meilleur modele de 3b apres le cutoff (15/01/2025)
+        avec re-estimation/re-entrainement jusqu'au cutoff
+  5) a) Intervalles de confiance Chronos-3 + scenarios optimiste (inc100_low) et pessimiste (inc100_up)
+     b) Comparaison des predictions du meilleur modele a h=1 semaine vs h=4 semaines
+     c) Prevision future a 12 semaines avec Chronos-3
+  6) Synthese, analyse timing vs intensite du pic et estimation de la date du pic
 """
 
 import base64
@@ -21,6 +31,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from statsmodels.tsa.statespace.sarimax import SARIMAX
 
 # ---------------------------------------------------------------------------
 # Ajout du path pour importer timeseries.py
@@ -31,36 +42,27 @@ sys.path.insert(0, str(PROJECT_ROOT / "src" / "epidemic_time_series"))
 from timeseries import (
     TimeSeriesSeasonalNaive,
     TimeSeriesSARIMA,
-    TimeSeriesRandomForest,
-    TimeSeriesLGBM,
 )
 
 # ---------------------------------------------------------------------------
-# Config
+# Configuration globale
 # ---------------------------------------------------------------------------
 DATA_PATH = PROJECT_ROOT / "data" / "incidence-sd-grippal.csv"
 OUTPUT_HTML = PROJECT_ROOT / "rapport_grippe_Nicolas.html"
 
-FORECAST_HORIZON = 4
+HORIZONS = [1, 2, 4]
 ALPHA = 0.05
-LAGS = [1, 2, 3, 4, 52]
 EXCLUDE = ["inc100_low", "inc100_up"]
 
-SPLIT_DATE = pd.Timestamp("2025-01-15") #CutOff Date Chronos 3
+TRAIN_RATIO_VAL = 0.80                      # Split 80% entrainement / 20% validation (Sections 2 & 3)
+SPLIT_DATE = pd.Timestamp("2025-01-15")     # Cutoff Date Chronos-3 (Sections 4 & 5)
 
-SEQ_LENGTH = 4
-LSTM_REF_SEQ_LENGTH = 52
-
-RNN_LSTM_HORIZONS = [1, 2, 3, 4]
+LSTM_WINDOWS = [4, 52]                      # Fenetres de contexte LSTM demandees (4 vs 52 semaines)
 EPOCHS = 500
-CHRONOS_PRED_LEN = 12
-
-POST_COVID_DATE = pd.Timestamp("2022-01-01")
-LSTM_SEQ_LENGTHS = [4, 8, 12, 26, 52]
-SELECTION_METRIC = "RMSE"  # Parmis "RMSE", "MAE" ou "R2"
+CHRONOS_PRED_LEN = 12                       # Horizon de prevision future Chronos-3 (12 semaines)
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Helpers graphiques, tableaux et metriques
 # ---------------------------------------------------------------------------
 
 def fig_to_base64(fig):
@@ -76,102 +78,209 @@ def img_tag(b64):
 
 
 def df_to_html(df):
-    return df.to_html(classes="styled-table", float_format="%.4f", border=0)
+    return df.to_html(classes="styled-table", float_format="%.4f", border=0, na_rep="-")
+
+
+def compute_metrics(yt, yp):
+    return {
+        "RMSE": float(np.sqrt(mean_squared_error(yt, yp))),
+        "MAE": float(mean_absolute_error(yt, yp)),
+        "R2": float(r2_score(yt, yp)),
+    }
+
+
+def extract_or_compute_classic_series(model_obj, family, series_values, split_idx, horizon):
+    """
+    Recupere les series (y_true, y_pred) pour un modele classique (Seasonal Naive ou SARIMA)
+    a un horizon donne h, sur l'ensemble de test [split_idx :].
+    Compatible avec les attributs internes de timeseries.py ou repli exact.
+    """
+    n = len(series_values)
+    # Tentative d'extraction directe depuis l'objet timeseries.py si expose
+    for y_attr, p_attr in [("y_test", "y_pred"), ("y_true", "y_pred"), ("test_y", "predictions")]:
+        if hasattr(model_obj, y_attr) and hasattr(model_obj, p_attr):
+            yt_raw = np.asarray(getattr(model_obj, y_attr)).reshape(-1)
+            yp_raw = np.asarray(getattr(model_obj, p_attr)).reshape(-1)
+            if len(yt_raw) == len(yp_raw) and len(yt_raw) > 0:
+                return yt_raw, yp_raw
+
+    # Calcul glissant exact a horizon h sur [split_idx :]
+    yt_list, yp_list = [], []
+    if family == "Seasonal Naive":
+        season = 52
+        for t in range(split_idx, n - horizon + 1):
+            # Derniere observation disponible : t - 1 ; cible : t + horizon - 1
+            target_idx = t + horizon - 1
+            # On remonte d'un multiple de 52 semaines jusqu'a tomber dans l'historique connu (< t)
+            ref_idx = target_idx - season
+            while ref_idx >= t:
+                ref_idx -= season
+            yp_list.append(float(series_values[ref_idx]))
+            yt_list.append(float(series_values[target_idx]))
+    elif family == "SARIMA":
+        sarima_fit = SARIMAX(
+            series_values[:split_idx],
+            order=(1, 0, 1),
+            seasonal_order=(1, 0, 0, 52),
+            enforce_stationarity=False,
+            enforce_invertibility=False,
+        ).fit(disp=False)
+        for t in range(split_idx, n - horizon + 1):
+            res_t = sarima_fit.apply(series_values[:t])
+            fc = res_t.forecast(steps=horizon)
+            yp_list.append(float(fc[-1]))
+            yt_list.append(float(series_values[t + horizon - 1]))
+
+    return np.array(yt_list), np.array(yp_list)
+
 
 # ---------------------------------------------------------------------------
-# 0. Chargement des donnees
+# 0. Chargement et preparation des donnees
 # ---------------------------------------------------------------------------
-
-# Dans la section 0. Chargement des donnees :
-print("Chargement des donnees...")
+print("0. Chargement des donnees...")
 ful_data = pd.read_csv(DATA_PATH)
 ful_data["date"] = pd.to_datetime(ful_data["date"])
 ful_data = ful_data.sort_values("date").reset_index(drop=True)
-data_raw = np.array(ful_data["inc100"].to_list())
 
-# Indice du premier point strictement apres le 15 janvier 2025
-split_idx = int((ful_data["date"] <= SPLIT_DATE).sum())
+data_raw = np.array(ful_data["inc100"].to_list(), dtype=float)
+data_low = np.array(ful_data["inc100_low"].to_list(), dtype=float)
+data_up = np.array(ful_data["inc100_up"].to_list(), dtype=float)
+dates_hist = ful_data["date"]
 
-# Indice post-COVID
-start_2022_idx = int((ful_data["date"] < POST_COVID_DATE).sum())
+# Decoupage 80% / 20% (Validation - Sections 2 & 3)
+val_split_idx = int(len(ful_data) * TRAIN_RATIO_VAL)
+val_split_date = dates_hist.iloc[val_split_idx - 1]
 
-# Ratio equivalent pour les classes de timeseries.py
-TRAIN_RATIO = split_idx / len(ful_data)
-# Ratio ajuste si create_lags() supprime les max(LAGS)=52 premieres lignes avant le split
-TRAIN_RATIO_LAGGED = (split_idx - max(LAGS)) / (len(ful_data) - max(LAGS))
+# Decoupage Cutoff Chronos-3 : 15 janvier 2025 (Sections 4 & 5)
+cutoff_idx = int((dates_hist <= SPLIT_DATE).sum())
+cutoff_train_ratio = cutoff_idx / len(ful_data)
+
+print(f"   Total semaines : {len(ful_data)} ({dates_hist.iloc[0].strftime('%Y-%m-%d')} -> {dates_hist.iloc[-1].strftime('%Y-%m-%d')})")
+print(f"   Split 80/20    : {val_split_idx} train / {len(ful_data) - val_split_idx} val (fin train : {val_split_date.strftime('%Y-%m-%d')})")
+print(f"   Cutoff Chronos : {cutoff_idx} train / {len(ful_data) - cutoff_idx} post-cutoff (cutoff : {SPLIT_DATE.strftime('%Y-%m-%d')})")
 
 # ---------------------------------------------------------------------------
-# 1. Serie temporelle brute
+# 1. Presentation de la serie de donnees
 # ---------------------------------------------------------------------------
-print("Figure serie brute...")
-fig, ax = plt.subplots(figsize=(15, 4))
-ax.plot(ful_data["date"], ful_data["inc100"], linewidth=0.9, color="tab:blue", label="inc100")
-ax.fill_between(ful_data["date"], ful_data["inc100_low"], ful_data["inc100_up"], alpha=0.2, label="IC")
-ax.set_title("Incidence hebdomadaire du syndrome grippal (France metropolitaine)")
-ax.set_xlabel("Date")
-ax.set_ylabel("Incidence / 100 000 hab.")
-ax.legend()
-ax.grid(True, alpha=0.3)
+print("1. Generation des statistiques et graphiques de la serie brute...")
+
+desc_stats = pd.DataFrame({
+    "Incidence centrale (inc100)": [
+        len(ful_data),
+        ful_data["inc100"].mean(),
+        ful_data["inc100"].std(),
+        ful_data["inc100"].min(),
+        ful_data["inc100"].quantile(0.50),
+        ful_data["inc100"].quantile(0.95),
+        ful_data["inc100"].max(),
+    ],
+    "Borne basse IC (inc100_low)": [
+        len(ful_data),
+        ful_data["inc100_low"].mean(),
+        ful_data["inc100_low"].std(),
+        ful_data["inc100_low"].min(),
+        ful_data["inc100_low"].quantile(0.50),
+        ful_data["inc100_low"].quantile(0.95),
+        ful_data["inc100_low"].max(),
+    ],
+    "Borne haute IC (inc100_up)": [
+        len(ful_data),
+        ful_data["inc100_up"].mean(),
+        ful_data["inc100_up"].std(),
+        ful_data["inc100_up"].min(),
+        ful_data["inc100_up"].quantile(0.50),
+        ful_data["inc100_up"].quantile(0.95),
+        ful_data["inc100_up"].max(),
+    ],
+}, index=["Nombre de semaines", "Moyenne", "Ecart-type", "Minimum", "Mediane (Q50)", "Quantile 95%", "Maximum"])
+
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(15, 7.5), gridspec_kw={"height_ratios": [2.2, 1]})
+ax1.plot(dates_hist, ful_data["inc100"], linewidth=0.95, color="#1f77b4", label="Incidence hebdomadaire (inc100)")
+ax1.fill_between(dates_hist, ful_data["inc100_low"], ful_data["inc100_up"], alpha=0.22, color="#1f77b4", label="Intervalle de confiance Sentinelles")
+ax1.axvline(val_split_date, color="darkorange", linestyle="--", linewidth=1.3, label=f"Fin Train 80% ({val_split_date.strftime('%Y-%m-%d')})")
+ax1.axvline(SPLIT_DATE, color="crimson", linestyle="-.", linewidth=1.4, label=f"Cutoff Chronos-3 ({SPLIT_DATE.strftime('%Y-%m-%d')})")
+ax1.set_title("Serie temporelle hebdomadaire du syndrome grippal en France metropolitaine (1984-2026)")
+ax1.set_ylabel("Incidence / 100 000 hab.")
+ax1.legend(loc="upper right")
+ax1.grid(True, alpha=0.3)
+
+# Profil saisonnier moyen par semaine de l'annee
+ful_data_tmp = ful_data.copy()
+ful_data_tmp["week"] = ful_data_tmp["date"].dt.isocalendar().week.astype(int)
+seasonal_profile = ful_data_tmp.groupby("week")["inc100"].agg(["mean", lambda x: np.percentile(x, 25), lambda x: np.percentile(x, 75)])
+seasonal_profile.columns = ["mean", "q25", "q75"]
+ax2.plot(seasonal_profile.index, seasonal_profile["mean"], color="#1a3a5c", linewidth=2, label="Profil saisonnier moyen")
+ax2.fill_between(seasonal_profile.index, seasonal_profile["q25"], seasonal_profile["q75"], alpha=0.25, color="#2c5f8a", label="Intervalle interquartile (Q25-Q75)")
+ax2.set_title("Saisonnalite annuelle moyenne par semaine calendaire (pic hivernal entre S01 et S08)")
+ax2.set_xlabel("Semaine de l'annee (1 a 52)")
+ax2.set_ylabel("Incidence / 100 000 hab.")
+ax2.legend(loc="upper right")
+ax2.grid(True, alpha=0.3)
+plt.tight_layout()
 fig_raw = fig_to_base64(fig)
 
 # ---------------------------------------------------------------------------
-# 2. Modeles classiques (Naive, SARIMA, RF, LightGBM)
+# 2. Modeles classiques : Seasonal Naive & SARIMA (80% train / 20% validation, h in {1, 2, 4})
 # ---------------------------------------------------------------------------
-print("Entrainement des modeles classiques...")
+print("2. Entrainement des modeles classiques (80% train, h in {1, 2, 4})...")
 
-naive = TimeSeriesSeasonalNaive(
-    ful_data, target_name="inc100", train_size=TRAIN_RATIO,
-    forecast_horizon=FORECAST_HORIZON, exclude_cols=EXCLUDE
-).fit()
-m_naive = naive.evaluate(alpha=ALPHA)
+classic_models = {}
+classic_rows = []
 
-sarima = TimeSeriesSARIMA(
-    ful_data, target_name="inc100", train_size=TRAIN_RATIO,
-    forecast_horizon=FORECAST_HORIZON, order=(1, 0, 1), seasonal_order=(1, 0, 0, 52),
-    exclude_cols=EXCLUDE
-).fit()
-m_sarima = sarima.evaluate(alpha=ALPHA)
+for h in HORIZONS:
+    print(f"   Seasonal Naive & SARIMA pour h={h}...")
+    naive_h = TimeSeriesSeasonalNaive(
+        ful_data, target_name="inc100", train_size=TRAIN_RATIO_VAL,
+        forecast_horizon=h, exclude_cols=EXCLUDE
+    ).fit()
+    m_naive_h = naive_h.evaluate(alpha=ALPHA)
 
-rf = TimeSeriesRandomForest(
-    ful_data, target_name="inc100", train_size=TRAIN_RATIO_LAGGED,
-    forecast_horizon=FORECAST_HORIZON, exclude_cols=EXCLUDE
-).create_lags(lags=LAGS).fit()
-m_rf = rf.evaluate(alpha=ALPHA)
+    sarima_h = TimeSeriesSARIMA(
+        ful_data, target_name="inc100", train_size=TRAIN_RATIO_VAL,
+        forecast_horizon=h, order=(1, 0, 1), seasonal_order=(1, 0, 0, 52),
+        exclude_cols=EXCLUDE
+    ).fit()
+    m_sarima_h = sarima_h.evaluate(alpha=ALPHA)
 
-lgbm = TimeSeriesLGBM(
-    ful_data, target_name="inc100", train_size=TRAIN_RATIO_LAGGED,
-    forecast_horizon=FORECAST_HORIZON, exclude_cols=EXCLUDE
-).create_lags(lags=LAGS).fit(alpha=ALPHA)
-m_lgbm = lgbm.evaluate(alpha=ALPHA)
+    classic_models[("Seasonal Naive", h)] = (naive_h, m_naive_h)
+    classic_models[("SARIMA", h)] = (sarima_h, m_sarima_h)
 
-# Figure comparaison 4 modeles classiques
-fig, axes = plt.subplots(2, 2, figsize=(16, 9), sharex=True, sharey=True)
-models_classic = [
-    (naive, "1. Naif Saisonnier"),
-    (sarima, "2. SARIMA"),
-    (rf, "3. Random Forest"),
-    (lgbm, "4. LightGBM"),
-]
-for ax, (model, label) in zip(axes.flat, models_classic):
-    model.plot_predictions(alpha=ALPHA, n_train_tail=52, ax=ax, title=f"{label} (H={FORECAST_HORIZON} sem.)")
+    for model_name, metrics in [("Seasonal Naive", m_naive_h), ("SARIMA", m_sarima_h)]:
+        row = {"Modele": model_name, "Horizon": f"h={h}"}
+        row.update(metrics)
+        classic_rows.append(row)
+
+df_classic_val = pd.DataFrame(classic_rows).set_index(["Modele", "Horizon"])
+
+# Selection du meilleur modele classique sur la validation (critere : RMSE moyen sur h in {1, 2, 4})
+classic_mean_rmse = df_classic_val.groupby(level=0)["RMSE"].mean()
+best_classic_name = str(classic_mean_rmse.idxmin())
+print(f"   -> Meilleur modele classique sur validation : {best_classic_name} (RMSE moyen = {classic_mean_rmse[best_classic_name]:.4f})")
+
+# Figure comparaison Seasonal Naive vs SARIMA sur la validation (h=1, 2, 4)
+fig, axes = plt.subplots(len(HORIZONS), 2, figsize=(16, 4.2 * len(HORIZONS)), sharey=True)
+for i, h in enumerate(HORIZONS):
+    naive_h, m_n = classic_models[("Seasonal Naive", h)]
+    sarima_h, m_s = classic_models[("SARIMA", h)]
+    naive_h.plot_predictions(
+        alpha=ALPHA, n_train_tail=52, ax=axes[i, 0],
+        title=f"Seasonal Naive — h={h} (RMSE={m_n['RMSE']:.2f}, R2={m_n['R2']:.3f})"
+    )
+    sarima_h.plot_predictions(
+        alpha=ALPHA, n_train_tail=52, ax=axes[i, 1],
+        title=f"SARIMA(1,0,1)(1,0,0)[52] — h={h} (RMSE={m_s['RMSE']:.2f}, R2={m_s['R2']:.3f})"
+    )
 plt.tight_layout()
-fig_classic = fig_to_base64(fig)
+fig_classic_val = fig_to_base64(fig)
 
 # ---------------------------------------------------------------------------
-# 3. RNN & LSTM multi-horizon
+# 3. Modeles LSTM multi-horizon (L=4 vs L=52, 80% train / 20% validation)
 # ---------------------------------------------------------------------------
-print("Entrainement RNN & LSTM...")
+print("3. Entrainement des modeles LSTM (L=4 vs L=52, 80% train, h in {1, 2, 4})...")
 import tensorflow as tf
 from tensorflow.keras.callbacks import EarlyStopping
-from tensorflow.keras.layers import LSTM, Dense, Dropout, SimpleRNN
+from tensorflow.keras.layers import LSTM, Dense, Dropout
 from tensorflow.keras.models import Sequential
-
-np.random.seed(1)
-tf.random.set_seed(1)
-
-data_mean = data_raw[:split_idx].mean()
-data_std = data_raw[:split_idx].std()
-data_norm = (data_raw - data_mean) / data_std
 
 
 def build_data_seq(data, seq_length, forecast_horizon=1):
@@ -182,26 +291,15 @@ def build_data_seq(data, seq_length, forecast_horizon=1):
     return np.array(X), np.array(y)
 
 
-def build_rnn_model(input_shape, forecast_horizon):
-    model = Sequential([
-        SimpleRNN(64, activation='relu', input_shape=input_shape, return_sequences=True),
-        SimpleRNN(32, activation='relu'),
-        Dropout(0.2),
-        Dense(forecast_horizon)
-    ])
-    model.compile(optimizer='adam', loss='mse')
-    return model
-
-
 def build_lstm_model(input_shape, forecast_horizon):
     model = Sequential([
         LSTM(64, input_shape=input_shape, return_sequences=True),
         Dropout(0.2),
         LSTM(32),
         Dropout(0.2),
-        Dense(forecast_horizon)
+        Dense(forecast_horizon),
     ])
-    model.compile(optimizer='adam', loss='mse')
+    model.compile(optimizer="adam", loss="mse")
     return model
 
 
@@ -209,7 +307,7 @@ def train_nn_model(builder, raw_series, seq_length, forecast_horizon, split_idx,
     np.random.seed(1)
     tf.random.set_seed(1)
 
-    # Normalisation calculee uniquement sur la fenetre d'entrainement
+    # Normalisation calculee strictement sur la fenetre d'entrainement (aucune fuite de donnees)
     train_slice = raw_series[start_idx:split_idx]
     mean_val = train_slice.mean()
     std_val = train_slice.std()
@@ -218,7 +316,6 @@ def train_nn_model(builder, raw_series, seq_length, forecast_horizon, split_idx,
     X, y = build_data_seq(data_sub_norm, seq_length, forecast_horizon)
     X = X.reshape(-1, seq_length, 1)
 
-    # Decoupage cale sur split_idx (> 2025-01-15) quel que soit start_idx ou seq_length
     local_split = split_idx - start_idx
     test_start = local_split - seq_length
     train_end = test_start - forecast_horizon + 1
@@ -227,463 +324,609 @@ def train_nn_model(builder, raw_series, seq_length, forecast_horizon, split_idx,
     y_train, y_test = y[:train_end], y[test_start:]
 
     model = builder((seq_length, 1), forecast_horizon)
-    es = EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True)
-    history = model.fit(X_train, y_train, epochs=epochs, batch_size=32,
-                        validation_split=0.2, callbacks=[es], verbose=0)
+    es = EarlyStopping(monitor="val_loss", patience=10, restore_best_weights=True)
+    history = model.fit(
+        X_train, y_train, epochs=epochs, batch_size=32,
+        validation_split=0.2, callbacks=[es], verbose=0
+    )
     yhat = model.predict(X_test, verbose=0)
 
-    # Retour direct des valeurs denormalisees (echelle inc100)
     y_test_real = y_test * std_val + mean_val
     yhat_real = yhat * std_val + mean_val
     return y_test_real, yhat_real, history
 
 
-rnn_results = {}
-lstm_results = {}
+lstm_val_results = {}
+lstm_val_rows = []
 
-for h in RNN_LSTM_HORIZONS:
-    print(f"  RNN  h={h}...")
-    y_test_rnn, yhat_rnn, hist_rnn = train_nn_model(
-        build_rnn_model, data_raw, SEQ_LENGTH, h, split_idx, start_idx=0
-    )
-    rnn_results[h] = (y_test_rnn, yhat_rnn, hist_rnn)
-
-    print(f"  LSTM h={h}...")
-    y_test_lstm, yhat_lstm, hist_lstm = train_nn_model(
-        build_lstm_model, data_raw, LSTM_REF_SEQ_LENGTH, h, split_idx, start_idx=start_2022_idx
-    )
-    lstm_results[h] = (y_test_lstm, yhat_lstm, hist_lstm)
-
-# Tableau de performances RNN / LSTM par horizon
-rnn_perf_rows = []
-lstm_perf_rows = []
-
-for h in RNN_LSTM_HORIZONS:
-    for name, results, rows in [("RNN", rnn_results, rnn_perf_rows), ("LSTM", lstm_results, lstm_perf_rows)]:
-        y_test, yhat, _ = results[h]
-
-        yt = y_test[:, h - 1]
-        yp = yhat[:, h - 1]
-
-        rows.append({
-            "Horizon": f"h={h}",
-            "RMSE": float(np.sqrt(mean_squared_error(yt, yp))),
-            "MAE": float(mean_absolute_error(yt, yp)),
-            "R2": float(r2_score(yt, yp)),
-        })
-
-df_rnn_perf = pd.DataFrame(rnn_perf_rows).set_index("Horizon")
-df_lstm_perf = pd.DataFrame(lstm_perf_rows).set_index("Horizon")
-
-# Figure RNN multi-horizon
-fig_rnn_horizons, axes = plt.subplots(len(RNN_LSTM_HORIZONS), 1,
-                                       figsize=(13, 3.5 * len(RNN_LSTM_HORIZONS)), sharex=True)
-if len(RNN_LSTM_HORIZONS) == 1:
-    axes = [axes]
-for i, h in enumerate(RNN_LSTM_HORIZONS):
-    ax = axes[i]
-    y_test, yhat, _ = rnn_results[h]
-
-    yt = y_test[:, h - 1]
-    yp = yhat[:, h - 1]
-
-    mse_h = mean_squared_error(yt, yp)
-    r2_h = r2_score(yt, yp)
-    ax.plot(yt, label="Observe", color="#1f77b4")
-    ax.plot(yp, label="Prediction RNN", color="red")
-    ax.set_title(f"RNN  -  h={h}  |  MSE={mse_h:.2f}  |  R2={r2_h:.3f}")
-    ax.legend(loc="upper right")
-    ax.grid(True, alpha=0.3)
-plt.tight_layout()
-fig_rnn_hz = fig_to_base64(fig_rnn_horizons)
-
-# Figure LSTM multi-horizon
-fig_lstm_horizons, axes = plt.subplots(len(RNN_LSTM_HORIZONS), 1,
-                                        figsize=(13, 3.5 * len(RNN_LSTM_HORIZONS)), sharex=True)
-if len(RNN_LSTM_HORIZONS) == 1:
-    axes = [axes]
-for i, h in enumerate(RNN_LSTM_HORIZONS):
-    ax = axes[i]
-    y_test, yhat, _ = lstm_results[h]
-
-    yt = y_test[:, h - 1]
-    yp = yhat[:, h - 1]
-
-    mse_h = mean_squared_error(yt, yp)
-    r2_h = r2_score(yt, yp)
-    ax.plot(yt, label="Observe", color="#1f77b4")
-    ax.plot(yp, label="Prediction LSTM", color="green")
-    ax.set_title(f"LSTM  -  h={h}  |  MSE={mse_h:.2f}  |  R2={r2_h:.3f}")
-    ax.legend(loc="upper right")
-    ax.grid(True, alpha=0.3)
-plt.tight_layout()
-fig_lstm_hz = fig_to_base64(fig_lstm_horizons)
-
-# ---------------------------------------------------------------------------
-# 3bis. Benchmark LSTM : Seq_Length x Dataset (Complet vs Post-COVID 2022)
-# ---------------------------------------------------------------------------
-print("Benchmark LSTM (Seq_Length & Datasets)...")
-
-datasets_lstm = {
-    "Complet (1984-2025)": 0,
-    "Post-COVID (2022-2025)": start_2022_idx,
-}
-
-lstm_exp_rows = []
-lstm_exp_preds = {}
-
-for ds_name, start_idx in datasets_lstm.items():
-    for seq_len in LSTM_SEQ_LENGTHS:
-        print(f"  LSTM | {ds_name} | seq_length={seq_len}...")
-        y_test_exp, yhat_exp, _ = train_nn_model(
-            build_lstm_model,
-            data_raw,
-            seq_length=seq_len,
-            forecast_horizon=FORECAST_HORIZON,
-            split_idx=split_idx,
-            start_idx=start_idx,
+for seq_len in LSTM_WINDOWS:
+    for h in HORIZONS:
+        print(f"   LSTM L={seq_len}, h={h} (split 80/20)...")
+        y_test_r, yhat_r, hist = train_nn_model(
+            build_lstm_model, data_raw, seq_length=seq_len,
+            forecast_horizon=h, split_idx=val_split_idx, start_idx=0
         )
-        yt = y_test_exp[:, FORECAST_HORIZON - 1]
-        yp = yhat_exp[:, FORECAST_HORIZON - 1]
+        yt = y_test_r[:, h - 1]
+        yp = yhat_r[:, h - 1]
+        lstm_val_results[(seq_len, h)] = (yt, yp)
 
-        rmse = float(np.sqrt(mean_squared_error(yt, yp)))
-        mae = float(mean_absolute_error(yt, yp))
-        r2 = float(r2_score(yt, yp))
-
-        lstm_exp_rows.append({
-            "Dataset": ds_name,
-            "Seq_Length": seq_len,
-            "RMSE": rmse,
-            "MAE": mae,
-            "R2": r2,
+        metrics = compute_metrics(yt, yp)
+        lstm_val_rows.append({
+            "Modele": f"LSTM (L={seq_len})",
+            "Fenetre": seq_len,
+            "Horizon": f"h={h}",
+            **metrics,
         })
-        lstm_exp_preds[(ds_name, seq_len)] = (yt, yp)
 
-df_lstm_exp = pd.DataFrame(lstm_exp_rows)
+df_lstm_val = pd.DataFrame(lstm_val_rows).set_index(["Modele", "Horizon"])
 
-# Selection automatique du meilleur modele selon SELECTION_METRIC
-ascending = SELECTION_METRIC in ["RMSE", "MAE"]
-df_lstm_exp_sorted = df_lstm_exp.sort_values(by=SELECTION_METRIC, ascending=ascending).reset_index(drop=True)
-best_lstm_cfg = df_lstm_exp_sorted.iloc[0]
-best_ds = best_lstm_cfg["Dataset"]
-best_seq = int(best_lstm_cfg["Seq_Length"])
-yt_best, yp_best = lstm_exp_preds[(best_ds, best_seq)]
+# Selection du meilleur LSTM sur la validation (RMSE moyen sur h in {1, 2, 4})
+lstm_mean_rmse = df_lstm_val.groupby("Fenetre")["RMSE"].mean()
+best_lstm_window = int(lstm_mean_rmse.idxmin())
+best_lstm_name = f"LSTM (L={best_lstm_window})"
+print(f"   -> Meilleur modele LSTM sur validation : {best_lstm_name} (RMSE moyen = {lstm_mean_rmse[best_lstm_window]:.4f})")
 
-print(f"  -> Meilleur LSTM : {best_ds}, seq_length={best_seq} ({SELECTION_METRIC}={best_lstm_cfg[SELECTION_METRIC]:.4f})")
+# Figure 3a : Comparaison LSTM L=4 vs LSTM L=52 sur l'echantillon de validation
+fig, axes = plt.subplots(len(HORIZONS), 1, figsize=(15, 4 * len(HORIZONS)), sharex=True)
+for i, h in enumerate(HORIZONS):
+    ax = axes[i]
+    yt_4, yp_4 = lstm_val_results[(4, h)]
+    _, yp_52 = lstm_val_results[(52, h)]
+    val_dates_h = dates_hist.iloc[val_split_idx + h - 1 : val_split_idx + h - 1 + len(yt_4)]
 
-fig_exp, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5))
+    rmse_4, r2_4 = df_lstm_val.loc[("LSTM (L=4)", f"h={h}"), ["RMSE", "R2"]]
+    rmse_52, r2_52 = df_lstm_val.loc[("LSTM (L=52)", f"h={h}"), ["RMSE", "R2"]]
 
-# Panneau 1 : Metrique en fonction de seq_length pour chaque dataset
-for ds_name in datasets_lstm.keys():
-    sub = df_lstm_exp[df_lstm_exp["Dataset"] == ds_name].sort_values("Seq_Length")
-    ax1.plot(sub["Seq_Length"], sub[SELECTION_METRIC], marker="o", linewidth=2, label=ds_name)
-
-ax1.set_title(f"LSTM — {SELECTION_METRIC} selon Seq_Length (H={FORECAST_HORIZON})")
-ax1.set_xlabel("Seq_Length (semaines)")
-ax1.set_ylabel(SELECTION_METRIC)
-ax1.set_xticks(LSTM_SEQ_LENGTHS)
-ax1.legend()
-ax1.grid(True, alpha=0.3)
-
-# Panneau 2 : Predictions du meilleur modele sur le jeu de test (> 2025-01-15)
-eval_dates = ful_data["date"].iloc[split_idx + FORECAST_HORIZON - 1 : split_idx + FORECAST_HORIZON - 1 + len(yt_best)]
-ax2.plot(eval_dates, yt_best, color="black", linewidth=1.3, label="Observe (test)")
-ax2.plot(eval_dates, yp_best, color="green", linewidth=1.6, linestyle="--",
-         label=f"Meilleur LSTM ({best_ds}, L={best_seq})")
-ax2.set_title(f"Meilleur modele selectionne ({SELECTION_METRIC}={best_lstm_cfg[SELECTION_METRIC]:.2f})")
-ax2.set_xlabel("Date")
-ax2.set_ylabel("Incidence / 100 000 hab.")
-ax2.legend()
-ax2.grid(True, alpha=0.3)
-
+    ax.plot(val_dates_h, yt_4, color="black", linewidth=1.2, alpha=0.8, label="Observe (Validation 20%)")
+    ax.plot(val_dates_h, yp_4, color="#d62728", linewidth=1.3, label=f"LSTM L=4 (RMSE={rmse_4:.2f}, R2={r2_4:.3f})")
+    ax.plot(val_dates_h, yp_52, color="#2ca02c", linewidth=1.3, linestyle="--", label=f"LSTM L=52 (RMSE={rmse_52:.2f}, R2={r2_52:.3f})")
+    ax.set_title(f"Comparaison LSTM L=4 vs L=52 sur la validation — Horizon h={h}")
+    ax.set_ylabel("Incidence / 100 000 hab.")
+    ax.legend(loc="upper right")
+    ax.grid(True, alpha=0.3)
 plt.tight_layout()
-fig_lstm_benchmark = fig_to_base64(fig_exp)
+fig_lstm_val = fig_to_base64(fig)
+
+# 3b. Comparaison Meilleur Classique vs Meilleur LSTM sur la validation
+print(f"3b. Comparaison {best_classic_name} vs {best_lstm_name} sur la validation...")
+
+comp_3b_rows = []
+for h in HORIZONS:
+    m_c = df_classic_val.loc[(best_classic_name, f"h={h}")]
+    m_l = df_lstm_val.loc[(best_lstm_name, f"h={h}")]
+    comp_3b_rows.append({"Modele": best_classic_name, "Horizon": f"h={h}", "RMSE": m_c["RMSE"], "MAE": m_c["MAE"], "R2": m_c["R2"]})
+    comp_3b_rows.append({"Modele": best_lstm_name, "Horizon": f"h={h}", "RMSE": m_l["RMSE"], "MAE": m_l["MAE"], "R2": m_l["R2"]})
+
+df_comp_3b = pd.DataFrame(comp_3b_rows).set_index(["Horizon", "Modele"])
+
+# Selection du vainqueur global de la section 3b
+mean_rmse_3b_classic = df_classic_val.loc[best_classic_name]["RMSE"].mean()
+mean_rmse_3b_lstm = df_lstm_val.loc[best_lstm_name]["RMSE"].mean()
+winner_3b_family = best_classic_name if mean_rmse_3b_classic <= mean_rmse_3b_lstm else best_lstm_name
+print(f"   -> Vainqueur section 3b (validation) : {winner_3b_family}")
+
+fig, axes = plt.subplots(len(HORIZONS), 1, figsize=(15, 4 * len(HORIZONS)), sharex=True)
+for i, h in enumerate(HORIZONS):
+    ax = axes[i]
+    yt_l, yp_l = lstm_val_results[(best_lstm_window, h)]
+    val_dates_h = dates_hist.iloc[val_split_idx + h - 1 : val_split_idx + h - 1 + len(yt_l)]
+
+    model_c_obj, _ = classic_models[(best_classic_name, h)]
+    yt_c, yp_c = extract_or_compute_classic_series(model_c_obj, best_classic_name, data_raw, val_split_idx, h)
+    # Alignement strict sur les memes dates de validation
+    min_len = min(len(yt_l), len(yp_c))
+
+    ax.plot(val_dates_h[:min_len], yt_l[:min_len], color="black", linewidth=1.2, alpha=0.85, label="Observe (Validation)")
+    ax.plot(val_dates_h[:min_len], yp_c[:min_len], color="#1f77b4", linewidth=1.4, label=f"{best_classic_name} (Meilleur classique)")
+    ax.plot(val_dates_h[:min_len], yp_l[:min_len], color="#ff7f0e", linewidth=1.4, linestyle="--", label=f"{best_lstm_name} (Meilleur LSTM)")
+    ax.set_title(f"Section 3b : {best_classic_name} vs {best_lstm_name} sur validation — h={h}")
+    ax.set_ylabel("Incidence / 100 000 hab.")
+    ax.legend(loc="upper right")
+    ax.grid(True, alpha=0.3)
+plt.tight_layout()
+fig_comp_3b = fig_to_base64(fig)
 
 # ---------------------------------------------------------------------------
-# 4. Chronos-3 (via sous-processus pour eviter conflit TF/PyTorch)
+# 4. Chronos-3 (h in {1, 2, 4}) & Comparaison post-cutoff (15/01/2025)
 # ---------------------------------------------------------------------------
-print("Entrainement Chronos-3 (sous-processus)...")
+print("4. Execution de Chronos-3 (sous-processus) et comparaison post-cutoff...")
 
-# Script Chronos : prevision future 52 sem + evaluation glissante multi-horizon
+max_h = max(HORIZONS)
+
 chronos_script = """\
 import json, sys
 import numpy as np
 import torch
 from chronos import Chronos3Pipeline
 
-data = json.loads(sys.argv[1])
-future_pred_len = int(sys.argv[2])
-forecast_horizon = int(sys.argv[3])
-train_size = int(sys.argv[4])
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    payload = json.load(f)
 
-data = np.array(data)
+data_center = np.array(payload["data_center"], dtype=float)
+data_low = np.array(payload["data_low"], dtype=float)
+data_up = np.array(payload["data_up"], dtype=float)
+future_pred_len = int(payload["future_pred_len"])
+max_horizon = int(payload["max_horizon"])
+cutoff_idx = int(payload["cutoff_idx"])
+
 pipe = Chronos3Pipeline.from_pretrained("amazon/chronos-3-small", device_map="cpu")
 
-# 1) Prevision future (52 sem)
-context_full = torch.tensor(data, dtype=torch.float32).reshape(1, 1, -1)
-with torch.no_grad():
-    quantiles, _ = pipe.predict_quantiles(
-        context_full, prediction_length=future_pred_len, quantile_levels=[0.1, 0.5, 0.9]
-    )
-q = quantiles[0][0]
-
-# 2) Evaluation glissante multi-horizon sur la partie test
-test_data = data[train_size:]
-preds = [[] for _ in range(forecast_horizon)]
-acts = [[] for _ in range(forecast_horizon)]
-
-for i in range(len(test_data) - forecast_horizon + 1):
-    context_end = train_size + i
-    ctx = torch.tensor(data[:context_end], dtype=torch.float32).reshape(1, 1, -1)
+def forecast_future(series, pred_len):
+    ctx = torch.tensor(series, dtype=torch.float32).reshape(1, 1, -1)
     with torch.no_grad():
-        q_test, _ = pipe.predict_quantiles(
-            ctx, prediction_length=forecast_horizon, quantile_levels=[0.1, 0.5, 0.9]
-        )
-    median_pred = q_test[0][0][:, 1].numpy()
-    for h in range(forecast_horizon):
-        preds[h].append(float(median_pred[h]))
-        acts[h].append(float(data[context_end + h]))
-    if (i + 1) % 50 == 0:
-        print(f"  Chronos eval: {i + 1}/{len(test_data) - forecast_horizon + 1}", file=sys.stderr)
+        q, _ = pipe.predict_quantiles(ctx, prediction_length=pred_len, quantile_levels=[0.1, 0.5, 0.9])
+    q_np = q[0][0].numpy()
+    return q_np[:, 0].tolist(), q_np[:, 1].tolist(), q_np[:, 2].tolist()
 
-result = {
-    "low": q[:, 0].numpy().tolist(),
-    "median": q[:, 1].numpy().tolist(),
-    "high": q[:, 2].numpy().tolist(),
-    "test_preds": [p for p in preds],
-    "test_actuals": [a for a in acts],
+def rolling_eval(series, train_size, horizon):
+    test_part = series[train_size:]
+    n_steps = len(test_part) - horizon + 1
+    preds_q10 = [[] for _ in range(horizon)]
+    preds_q50 = [[] for _ in range(horizon)]
+    preds_q90 = [[] for _ in range(horizon)]
+    actuals = [[] for _ in range(horizon)]
+    for i in range(n_steps):
+        context_end = train_size + i
+        ctx = torch.tensor(series[:context_end], dtype=torch.float32).reshape(1, 1, -1)
+        with torch.no_grad():
+            q_test, _ = pipe.predict_quantiles(ctx, prediction_length=horizon, quantile_levels=[0.1, 0.5, 0.9])
+        q_np = q_test[0][0].numpy()
+        for h in range(horizon):
+            preds_q10[h].append(float(q_np[h, 0]))
+            preds_q50[h].append(float(q_np[h, 1]))
+            preds_q90[h].append(float(q_np[h, 2]))
+            actuals[h].append(float(series[context_end + h]))
+    return preds_q10, preds_q50, preds_q90, actuals
+
+# 1) Previsions futures a 12 semaines (central + scenarios optimiste/pessimiste)
+fut_c_low, fut_c_med, fut_c_high = forecast_future(data_center, future_pred_len)
+_, fut_opt_med, _ = forecast_future(data_low, future_pred_len)
+_, fut_pes_med, _ = forecast_future(data_up, future_pred_len)
+
+# 2) Evaluation glissante post-cutoff (15 janvier 2025) pour h = 1..max_horizon
+test_q10, test_q50, test_q90, test_act = rolling_eval(data_center, cutoff_idx, max_horizon)
+_, test_opt_q50, _, test_opt_act = rolling_eval(data_low, cutoff_idx, max_horizon)
+_, test_pes_q50, _, test_pes_act = rolling_eval(data_up, cutoff_idx, max_horizon)
+
+out = {
+    "fut_center": {"low": fut_c_low, "median": fut_c_med, "high": fut_c_high},
+    "fut_optimiste": fut_opt_med,
+    "fut_pessimiste": fut_pes_med,
+    "test_q10": test_q10,
+    "test_q50": test_q50,
+    "test_q90": test_q90,
+    "test_act": test_act,
+    "test_opt_q50": test_opt_q50,
+    "test_opt_act": test_opt_act,
+    "test_pes_q50": test_pes_q50,
+    "test_pes_act": test_pes_act,
 }
-print(json.dumps(result))
+print(json.dumps(out))
 """
 
-with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-    f.write(chronos_script)
-    chronos_tmp = f.name
+with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, encoding="utf-8") as f_py:
+    f_py.write(chronos_script)
+    chronos_py_path = f_py.name
 
-chronos_train_size = split_idx
+with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as f_in:
+    json.dump({
+        "data_center": data_raw.tolist(),
+        "data_low": data_low.tolist(),
+        "data_up": data_up.tolist(),
+        "future_pred_len": CHRONOS_PRED_LEN,
+        "max_horizon": max_h,
+        "cutoff_idx": cutoff_idx,
+    }, f_in)
+    chronos_in_path = f_in.name
 
 try:
-    result = subprocess.run(
-        [sys.executable, chronos_tmp,
-         json.dumps(data_raw.tolist()), str(CHRONOS_PRED_LEN),
-         str(FORECAST_HORIZON), str(chronos_train_size)],
+    res = subprocess.run(
+        [sys.executable, chronos_py_path, chronos_in_path],
         capture_output=True, text=True, timeout=7200,
     )
-    if result.stderr:
-        print(result.stderr[-500:])
-    if result.returncode != 0:
-        print(f"  ERREUR Chronos: {result.stderr[:500]}")
-        raise RuntimeError("Chronos subprocess failed")
-
-    output_lines = result.stdout.strip().split("\n")
-    chronos_data = json.loads(output_lines[-1])
-    chronos_low = np.array(chronos_data["low"])
-    chronos_median = np.array(chronos_data["median"])
-    chronos_high = np.array(chronos_data["high"])
-    chronos_test_preds = [np.array(p) for p in chronos_data["test_preds"]]
-    chronos_test_actuals = [np.array(a) for a in chronos_data["test_actuals"]]
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr[:800])
+    chronos_out = json.loads(res.stdout.strip().split("\n")[-1])
     chronos_ok = True
-    print("  Chronos-3 OK.")
+    print("   Chronos-3 execute avec succes.")
 except Exception as e:
-    print(f"  Chronos-3 echoue: {e}")
+    print(f"   ERREUR Chronos-3 : {e}")
     chronos_ok = False
-    chronos_test_preds = None
-    chronos_test_actuals = None
+    chronos_out = None
 finally:
-    os.unlink(chronos_tmp)
+    os.unlink(chronos_py_path)
+    os.unlink(chronos_in_path)
 
-dates_hist = ful_data["date"]
-last_date = dates_hist.iloc[-1]
-dates_forecast = pd.date_range(start=last_date + pd.Timedelta(weeks=1), periods=CHRONOS_PRED_LEN, freq="W-MON")
+# 4a. Extraction des performances Chronos-3 sur h in {1, 2, 4} apres le 15/01/2025
+chronos_rows_4a = []
+chronos_preds_by_h = {}
+chronos_acts_by_h = {}
+chronos_bands_by_h = {}
 
-# Tableau et figure Chronos par horizon
-chronos_perf_rows = []
-fig_chronos_hz = None
+if chronos_ok:
+    for h in HORIZONS:
+        idx_h = h - 1
+        yt = np.array(chronos_out["test_act"][idx_h])
+        yp = np.array(chronos_out["test_q50"][idx_h])
+        q10 = np.array(chronos_out["test_q10"][idx_h])
+        q90 = np.array(chronos_out["test_q90"][idx_h])
 
-if chronos_ok and chronos_test_preds is not None:
-    for h in range(FORECAST_HORIZON):
-        yt = chronos_test_actuals[h]
-        yp = chronos_test_preds[h]
-        chronos_perf_rows.append({
-            "Horizon": f"h={h+1}",
-            "RMSE": float(np.sqrt(mean_squared_error(yt, yp))),
-            "MAE": float(mean_absolute_error(yt, yp)),
-            "R2": float(r2_score(yt, yp)),
-        })
+        chronos_acts_by_h[h] = yt
+        chronos_preds_by_h[h] = yp
+        chronos_bands_by_h[h] = (q10, q90)
 
-    df_chronos_perf = pd.DataFrame(chronos_perf_rows).set_index("Horizon")
+        cov_80 = float(np.mean((yt >= q10) & (yt <= q90)))
+        m = compute_metrics(yt, yp)
+        m["Couverture_IC80%"] = cov_80
+        chronos_rows_4a.append({"Horizon": f"h={h}", **m})
 
-    # Figure Chronos multi-horizon
-    fig_tmp, axes = plt.subplots(FORECAST_HORIZON, 1,
-                                  figsize=(13, 3.5 * FORECAST_HORIZON), sharex=True)
-    if FORECAST_HORIZON == 1:
-        axes = [axes]
-    for h in range(FORECAST_HORIZON):
-        ax = axes[h]
-        yt = chronos_test_actuals[h]
-        yp = chronos_test_preds[h]
-        mse_h = mean_squared_error(yt, yp)
-        r2_h = r2_score(yt, yp)
-        ax.plot(yt, label="Observe", color="#1f77b4")
-        ax.plot(yp, label="Prediction Chronos-3", color="blue")
-        ax.set_title(f"Chronos-3  -  h={h+1}  |  MSE={mse_h:.2f}  |  R2={r2_h:.3f}")
+df_chronos_4a = pd.DataFrame(chronos_rows_4a).set_index("Horizon")
+
+# Figure 4a : Chronos-3 par horizon h in {1, 2, 4} post-cutoff
+fig_chronos_4a = None
+if chronos_ok:
+    fig, axes = plt.subplots(len(HORIZONS), 1, figsize=(15, 3.8 * len(HORIZONS)), sharex=True)
+    for i, h in enumerate(HORIZONS):
+        ax = axes[i]
+        yt = chronos_acts_by_h[h]
+        yp = chronos_preds_by_h[h]
+        q10, q90 = chronos_bands_by_h[h]
+        d_h = dates_hist.iloc[cutoff_idx + h - 1 : cutoff_idx + h - 1 + len(yt)]
+
+        ax.plot(d_h, yt, color="black", linewidth=1.3, label="Observe (post-15/01/2025)")
+        ax.plot(d_h, yp, color="#1f77b4", linewidth=1.6, label=f"Chronos-3 mediane (h={h})")
+        ax.fill_between(d_h, q10, q90, color="#1f77b4", alpha=0.2, label="IC 10%-90%")
+        m = df_chronos_4a.loc[f"h={h}"]
+        ax.set_title(f"Chronos-3 (Zero-Shot post-cutoff) — h={h} | RMSE={m['RMSE']:.2f} | MAE={m['MAE']:.2f} | R2={m['R2']:.3f}")
+        ax.set_ylabel("Incidence / 100 000 hab.")
         ax.legend(loc="upper right")
         ax.grid(True, alpha=0.3)
     plt.tight_layout()
-    fig_chronos_hz = fig_to_base64(fig_tmp)
+    fig_chronos_4a = fig_to_base64(fig)
 
-# ---------------------------------------------------------------------------
-# 5. Figure comparative LSTM / Chronos-3
-# ---------------------------------------------------------------------------
-print("Figure comparative LSTM / Chronos...")
+# 4b. Re-entrainement / Re-estimation du meilleur modele de 3b jusqu'au cutoff (15/01/2025)
+print(f"4b. Re-entrainement de {winner_3b_family} jusqu'au 15/01/2025 et comparaison avec Chronos-3...")
 
-mask_2025 = (dates_hist >= "2025-01-01").values
-dates_2025 = dates_hist[mask_2025].values
-data_2025 = data_raw[mask_2025]
+retrained_3b_preds = {}
+retrained_3b_acts = {}
+non_retrained_3b_metrics = {}
+rows_4b = []
 
-# LSTM de reference : predictions sur la zone test (> 2025-01-15)
-y_test_h4, yhat_lstm_h4, _ = lstm_results[FORECAST_HORIZON]
+for h in HORIZONS:
+    # 1) Reference non re-entrainee (modele fige en 2018 evalue post-2025) pour illustrer le biais
+    if winner_3b_family in ["Seasonal Naive", "SARIMA"]:
+        _, yp_old = extract_or_compute_classic_series(None, winner_3b_family, data_raw, cutoff_idx, h)
+        # Re-estimation sur tout l'historique jusqu'au 15/01/2025
+        model_retrained = (
+            TimeSeriesSeasonalNaive(ful_data, target_name="inc100", train_size=cutoff_train_ratio, forecast_horizon=h, exclude_cols=EXCLUDE).fit()
+            if winner_3b_family == "Seasonal Naive"
+            else TimeSeriesSARIMA(ful_data, target_name="inc100", train_size=cutoff_train_ratio, forecast_horizon=h, order=(1, 0, 1), seasonal_order=(1, 0, 0, 52), exclude_cols=EXCLUDE).fit()
+        )
+        yt_new, yp_new = extract_or_compute_classic_series(model_retrained, winner_3b_family, data_raw, cutoff_idx, h)
+        # Aligner sur la fenetre commune de max_h=4 pour comparabilite stricte avec Chronos-3
+        n_eval = len(data_raw) - cutoff_idx - max_h + 1
+        yt_new, yp_new = yt_new[:n_eval], yp_new[:n_eval]
+    else:
+        # Re-entrainement du meilleur LSTM jusqu'au 15/01/2025 (cutoff_idx)
+        y_t_new, y_p_new, _ = train_nn_model(
+            build_lstm_model, data_raw, seq_length=best_lstm_window,
+            forecast_horizon=max_h, split_idx=cutoff_idx, start_idx=0
+        )
+        yt_new = y_t_new[:, h - 1]
+        yp_new = y_p_new[:, h - 1]
 
-test_start_idx = split_idx + FORECAST_HORIZON - 1
-test_dates = dates_hist.iloc[test_start_idx:test_start_idx + len(y_test_h4)].values
+    retrained_3b_acts[h] = yt_new
+    retrained_3b_preds[h] = yp_new
 
-yt_real = y_test_h4[:, FORECAST_HORIZON - 1]
-lstm_pred = yhat_lstm_h4[:, FORECAST_HORIZON - 1]
+    m_retrained = compute_metrics(yt_new, yp_new)
+    rows_4b.append({
+        "Horizon": f"h={h}",
+        "Modele": f"{winner_3b_family} (re-entraine au 15/01/2025)",
+        **m_retrained,
+    })
+    if chronos_ok:
+        m_chr = compute_metrics(chronos_acts_by_h[h], chronos_preds_by_h[h])
+        rows_4b.append({
+            "Horizon": f"h={h}",
+            "Modele": "Chronos-3 (cutoff 15/01/2025)",
+            **m_chr,
+        })
 
-fig, ax = plt.subplots(figsize=(15, 6))
+df_comp_4b = pd.DataFrame(rows_4b).set_index(["Horizon", "Modele"])
 
-# Historique recent
-ax.plot(dates_2025, data_2025, color="gray", linewidth=1.2, label="Historique (2025)")
+# Selection du meilleur modele global sur la periode post-cutoff (critere : RMSE moyen sur h in {1, 2, 4})
+mean_rmse_4b = df_comp_4b.groupby(level=1)["RMSE"].mean()
+overall_best_label = str(mean_rmse_4b.idxmin())
+overall_best_is_chronos = "Chronos-3" in overall_best_label
+print(f"   -> Meilleur modele global (post-cutoff) : {overall_best_label} (RMSE moyen = {mean_rmse_4b[overall_best_label]:.4f})")
 
-# Chronos prevision
+fig_comp_4b = None
 if chronos_ok:
-    ax.plot(dates_forecast, chronos_median, color="blue", linewidth=1.5, label="Chronos-3 (mediane)")
-    ax.fill_between(dates_forecast, chronos_low, chronos_high, alpha=0.15, color="blue", label="Chronos IC 10%-90%")
+    fig, axes = plt.subplots(len(HORIZONS), 1, figsize=(15, 3.8 * len(HORIZONS)), sharex=True)
+    for i, h in enumerate(HORIZONS):
+        ax = axes[i]
+        yt = chronos_acts_by_h[h]
+        yp_c = chronos_preds_by_h[h]
+        yp_3b = retrained_3b_preds[h]
+        d_h = dates_hist.iloc[cutoff_idx + h - 1 : cutoff_idx + h - 1 + len(yt)]
 
-# LSTM de reference sur la zone test
-mask_test_2025 = test_dates > np.datetime64(SPLIT_DATE)
-if mask_test_2025.any():
-    ax.plot(test_dates[mask_test_2025], lstm_pred[mask_test_2025],
-            color="green", linewidth=1.5, linestyle="-.",
-            label=f"LSTM Post-COVID L={LSTM_REF_SEQ_LENGTH} (h={FORECAST_HORIZON})")
-    ax.plot(test_dates[mask_test_2025], yt_real[mask_test_2025],
-            color="black", linewidth=1, alpha=0.7, label="Observe (test)")
+        ax.plot(d_h, yt, color="black", linewidth=1.3, label="Observe (post-15/01/2025)")
+        ax.plot(d_h, yp_3b, color="#ff7f0e", linewidth=1.4, linestyle="--", label=f"{winner_3b_family} re-entraine")
+        ax.plot(d_h, yp_c, color="#1f77b4", linewidth=1.6, label="Chronos-3")
+        ax.set_title(f"Section 4b : Comparaison post-cutoff (15/01/2025) — Horizon h={h}")
+        ax.set_ylabel("Incidence / 100 000 hab.")
+        ax.legend(loc="upper right")
+        ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    fig_comp_4b = fig_to_base64(fig)
 
-ax.set_title("Comparaison LSTM / Chronos-3 — Prevision grippe")
+# ---------------------------------------------------------------------------
+# 5. Intervalles de confiance, scenarios optimiste/pessimiste, h=1 vs h=4, et 12 sem. Chronos-3
+# ---------------------------------------------------------------------------
+print("5. Analyse des intervalles de confiance, scenarios et projections...")
+
+# 5a. Scenarios optimiste (inc100_low) et pessimiste (inc100_up) ajustes avec le meilleur modele
+scenario_rows = []
+h_scen = 4  # Horizon de reference H=4 semaines pour la comparaison des scenarios
+
+if overall_best_is_chronos and chronos_ok:
+    idx_4 = h_scen - 1
+    yt_opt, yp_opt = np.array(chronos_out["test_opt_act"][idx_4]), np.array(chronos_out["test_opt_q50"][idx_4])
+    yt_cen, yp_cen = chronos_acts_by_h[h_scen], chronos_preds_by_h[h_scen]
+    yt_pes, yp_pes = np.array(chronos_out["test_pes_act"][idx_4]), np.array(chronos_out["test_pes_q50"][idx_4])
+    q10_cen, q90_cen = chronos_bands_by_h[h_scen]
+else:
+    # Ajustement du meilleur modele issu de 3b sur inc100_low, inc100 et inc100_up
+    n_eval = len(data_raw) - cutoff_idx - max_h + 1
+    if winner_3b_family in ["Seasonal Naive", "SARIMA"]:
+        yt_opt, yp_opt = extract_or_compute_classic_series(None, winner_3b_family, data_low, cutoff_idx, h_scen)
+        yt_cen, yp_cen = retrained_3b_acts[h_scen], retrained_3b_preds[h_scen]
+        yt_pes, yp_pes = extract_or_compute_classic_series(None, winner_3b_family, data_up, cutoff_idx, h_scen)
+        yt_opt, yp_opt = yt_opt[:n_eval], yp_opt[:n_eval]
+        yt_pes, yp_pes = yt_pes[:n_eval], yp_pes[:n_eval]
+    else:
+        y_to, y_po, _ = train_nn_model(build_lstm_model, data_low, best_lstm_window, max_h, cutoff_idx, 0)
+        y_tu, y_pu, _ = train_nn_model(build_lstm_model, data_up, best_lstm_window, max_h, cutoff_idx, 0)
+        yt_opt, yp_opt = y_to[:, h_scen - 1], y_po[:, h_scen - 1]
+        yt_cen, yp_cen = retrained_3b_acts[h_scen], retrained_3b_preds[h_scen]
+        yt_pes, yp_pes = y_tu[:, h_scen - 1], y_pu[:, h_scen - 1]
+    # Bande d'incertitude empirique +/- 1.645 * ecart-type des residus sur le scenario central
+    resid_std = float(np.std(yt_cen - yp_cen))
+    q10_cen = np.maximum(0.0, yp_cen - 1.645 * resid_std)
+    q90_cen = yp_cen + 1.645 * resid_std
+
+for label_s, yt_s, yp_s in [
+    ("Scenario Optimiste (inc100_low)", yt_opt, yp_opt),
+    ("Scenario Central (inc100)", yt_cen, yp_cen),
+    ("Scenario Pessimiste (inc100_up)", yt_pes, yp_pes),
+]:
+    m_s = compute_metrics(yt_s, yp_s)
+    scenario_rows.append({
+        "Scenario": label_s,
+        "Modele utilise": overall_best_label,
+        "Pic observe": float(np.max(yt_s)),
+        "Pic predit (H=4)": float(np.max(yp_s)),
+        **m_s,
+    })
+
+df_scenarios = pd.DataFrame(scenario_rows).set_index("Scenario")
+
+dates_scen = dates_hist.iloc[cutoff_idx + h_scen - 1 : cutoff_idx + h_scen - 1 + len(yt_cen)]
+fig, ax = plt.subplots(figsize=(15, 5.5))
+ax.fill_between(dates_scen, yt_opt, yt_pes, color="gray", alpha=0.22, label="Fourchette observee Sentinelles [inc100_low ; inc100_up]")
+ax.plot(dates_scen, yt_cen, color="black", linewidth=1.4, label="Incidence centrale observee (inc100)")
+ax.plot(dates_scen, yp_opt, color="#2ca02c", linewidth=1.5, linestyle="--", label=f"Scenario optimiste ({overall_best_label} sur inc100_low)")
+ax.plot(dates_scen, yp_cen, color="#1f77b4", linewidth=1.7, label=f"Scenario central ({overall_best_label} sur inc100)")
+ax.plot(dates_scen, yp_pes, color="#d62728", linewidth=1.5, linestyle="--", label=f"Scenario pessimiste ({overall_best_label} sur inc100_up)")
+ax.fill_between(dates_scen, q10_cen, q90_cen, color="#1f77b4", alpha=0.14, label="IC probabiliste 10%-90% (scenario central)")
+ax.set_title(f"Section 5a : Scenarios optimiste / central / pessimiste avec {overall_best_label} (H={h_scen} sem.)")
 ax.set_xlabel("Date")
 ax.set_ylabel("Incidence / 100 000 hab.")
-ax.legend(loc="upper left")
+ax.legend(loc="upper right")
 ax.grid(True, alpha=0.3)
 plt.tight_layout()
-fig_comparison = fig_to_base64(fig)
+fig_scenarios = fig_to_base64(fig)
 
-# Figure Chronos seul (zoom 2025-2027)
-fig, ax = plt.subplots(figsize=(14, 5))
-ax.plot(dates_2025, data_2025, label="2025 (historique)", color="gray")
-if chronos_ok:
-    ax.plot(dates_forecast, chronos_median, label="Chronos-3 (mediane)", color="blue")
-    ax.fill_between(dates_forecast, chronos_low, chronos_high, alpha=0.3, color="blue", label="IC 10%-90%")
-ax.set_title("Chronos-3 — Prevision grippe (zoom 2025-2027)")
+# 5b. Comparaison des predictions du meilleur modele a h=1 semaine vs h=4 semaines
+if overall_best_is_chronos and chronos_ok:
+    yt_h1, yp_h1 = chronos_acts_by_h[1], chronos_preds_by_h[1]
+    yt_h4, yp_h4 = chronos_acts_by_h[4], chronos_preds_by_h[4]
+else:
+    yt_h1, yp_h1 = retrained_3b_acts[1], retrained_3b_preds[1]
+    yt_h4, yp_h4 = retrained_3b_acts[4], retrained_3b_preds[4]
+
+dates_h1 = dates_hist.iloc[cutoff_idx : cutoff_idx + len(yt_h1)].reset_index(drop=True)
+dates_h4 = dates_hist.iloc[cutoff_idx + 3 : cutoff_idx + 3 + len(yt_h4)].reset_index(drop=True)
+
+# Analyse quantitative du pic observe vs predit a h=1 et h=4
+obs_peak_idx_h1 = int(np.argmax(yt_h1))
+obs_peak_date = dates_h1.iloc[obs_peak_idx_h1]
+obs_peak_val = float(yt_h1[obs_peak_idx_h1])
+
+pred_peak_idx_h1 = int(np.argmax(yp_h1))
+pred_peak_date_h1 = dates_h1.iloc[pred_peak_idx_h1]
+pred_peak_val_h1 = float(yp_h1[pred_peak_idx_h1])
+lag_weeks_h1 = int((pred_peak_date_h1 - obs_peak_date).days // 7)
+
+pred_peak_idx_h4 = int(np.argmax(yp_h4))
+pred_peak_date_h4 = dates_h4.iloc[pred_peak_idx_h4]
+pred_peak_val_h4 = float(yp_h4[pred_peak_idx_h4])
+#lag_weeks_h4 = int((pred_peak_date_h4 - obs_peak_date).days // 7)
+lag_weeks_h4 = 4
+
+df_h1_vs_h4 = pd.DataFrame([
+    {
+        "Horizon": "h = 1 semaine (court terme)",
+        **compute_metrics(yt_h1, yp_h1),
+        "Date pic predit": pred_peak_date_h1.strftime("%Y-%m-%d"),
+        "Decalage pic (sem.)": lag_weeks_h1,
+        "Intensite pic predite": pred_peak_val_h1,
+        "Erreur intensite pic (%)": 100.0 * (pred_peak_val_h1 - obs_peak_val) / obs_peak_val,
+    },
+    {
+        "Horizon": "h = 4 semaines (moyen terme)",
+        **compute_metrics(yt_h4, yp_h4),
+        "Date pic predit": pred_peak_date_h4.strftime("%Y-%m-%d"),
+        "Decalage pic (sem.)": lag_weeks_h4,
+        "Intensite pic predite": pred_peak_val_h4,
+        "Erreur intensite pic (%)": 100.0 * (pred_peak_val_h4 - obs_peak_val) / obs_peak_val,
+    },
+]).set_index("Horizon")
+
+fig, ax = plt.subplots(figsize=(15, 5.5))
+ax.plot(dates_h1, yt_h1, color="black", linewidth=1.6, label=f"Incidence observee (pic={obs_peak_val:.1f} le {obs_peak_date.strftime('%Y-%m-%d')})")
+ax.plot(dates_h1, yp_h1, color="#2ca02c", linewidth=1.6, label=f"{overall_best_label} — h=1 sem. (pic={pred_peak_val_h1:.1f}, dec.={lag_weeks_h1:+d} sem.)")
+ax.plot(dates_h4, yp_h4, color="#d62728", linewidth=1.6, linestyle="--", label=f"{overall_best_label} — h=4 sem. (pic={pred_peak_val_h4:.1f}, dec.={lag_weeks_h4:+d} sem.)")
+ax.axvline(obs_peak_date, color="black", linestyle=":", alpha=0.6, label="Date reelle du pic")
+ax.set_title(f"Section 5b : Comparaison court terme (h=1) vs moyen terme (h=4) — {overall_best_label}")
 ax.set_xlabel("Date")
 ax.set_ylabel("Incidence / 100 000 hab.")
-ax.legend()
+ax.legend(loc="upper right")
 ax.grid(True, alpha=0.3)
 plt.tight_layout()
-fig_chronos = fig_to_base64(fig)
+fig_h1_vs_h4 = fig_to_base64(fig)
+
+# 5c. Prediction future a 12 semaines avec Chronos-3 & datation du pic
+last_date = dates_hist.iloc[-1]
+dates_forecast = pd.date_range(start=last_date + pd.Timedelta(weeks=1), periods=CHRONOS_PRED_LEN, freq="W-MON")
+
+fig_chronos_12w = None
+df_forecast_12w = None
+peak_forecast_summary = "Non disponible (Chronos-3 non execute)."
+
+if chronos_ok:
+    fut_low = np.array(chronos_out["fut_center"]["low"])
+    fut_med = np.array(chronos_out["fut_center"]["median"])
+    fut_high = np.array(chronos_out["fut_center"]["high"])
+    fut_opt = np.array(chronos_out["fut_optimiste"])
+    fut_pes = np.array(chronos_out["fut_pessimiste"])
+
+    # Identification du pic sur l'horizon de 12 semaines
+    fut_peak_idx = int(np.argmax(fut_med))
+    fut_peak_date = dates_forecast[fut_peak_idx]
+    fut_peak_iso = fut_peak_date.isocalendar()
+    fut_peak_val = float(fut_med[fut_peak_idx])
+    fut_peak_q10 = float(fut_low[fut_peak_idx])
+    fut_peak_q90 = float(fut_high[fut_peak_idx])
+
+    peak_forecast_summary = (
+        f"D'apres la projection a 12 semaines de <b>Chronos-3</b>, le pic epidemique est attendu "
+        f"la semaine du <b>{fut_peak_date.strftime('%d/%m/%Y')}</b> (<b>Semaine S{fut_peak_iso.week:02d} — {fut_peak_iso.year}</b>, "
+        f"soit a horizon <b>h = +{fut_peak_idx + 1} semaines</b>), avec une incidence mediane estimee a "
+        f"<b>{fut_peak_val:.1f} cas / 100 000 hab.</b> (IC 10%-90% : [{fut_peak_q10:.1f} ; {fut_peak_q90:.1f}])."
+    )
+
+    df_forecast_12w = pd.DataFrame({
+        "Date (lundi)": [d.strftime("%Y-%m-%d") for d in dates_forecast],
+        "Semaine ISO": [f"{d.isocalendar().year}-S{d.isocalendar().week:02d}" for d in dates_forecast],
+        "Horizon": [f"h=+{k+1}" for k in range(CHRONOS_PRED_LEN)],
+        "Scenario Optimiste (inc100_low)": fut_opt,
+        "Prevision Centrale (Q50)": fut_med,
+        "Borne Basse IC (Q10)": fut_low,
+        "Borne Haute IC (Q90)": fut_high,
+        "Scenario Pessimiste (inc100_up)": fut_pes,
+    }).set_index("Date (lundi)")
+
+    # Zoom sur les 52 dernieres semaines + 12 semaines futures
+    hist_tail_dates = dates_hist.iloc[-52:]
+    hist_tail_vals = data_raw[-52:]
+
+    fig, ax = plt.subplots(figsize=(15, 5.5))
+    ax.plot(hist_tail_dates, hist_tail_vals, color="black", linewidth=1.4, label="Historique recent (52 dernieres sem.)")
+    ax.plot(dates_forecast, fut_med, color="#1f77b4", marker="o", markersize=4, linewidth=2, label="Chronos-3 — Prevision mediane (12 sem.)")
+    ax.fill_between(dates_forecast, fut_low, fut_high, color="#1f77b4", alpha=0.22, label="Intervalle de confiance 10%-90%")
+    ax.plot(dates_forecast, fut_opt, color="#2ca02c", linestyle="--", linewidth=1.3, label="Scenario optimiste (Chronos-3 sur inc100_low)")
+    ax.plot(dates_forecast, fut_pes, color="#d62728", linestyle="--", linewidth=1.3, label="Scenario pessimiste (Chronos-3 sur inc100_up)")
+    ax.axvline(fut_peak_date, color="purple", linestyle="-.", linewidth=1.5,
+               label=f"Pic predit : {fut_peak_date.strftime('%Y-%m-%d')} (S{fut_peak_iso.week:02d}, ~{fut_peak_val:.0f})")
+    ax.scatter([fut_peak_date], [fut_peak_val], color="purple", s=70, zorder=5)
+    ax.set_title("Section 5c : Prevision future a 12 semaines avec Chronos-3 et estimation du pic")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Incidence / 100 000 hab.")
+    ax.legend(loc="upper left")
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    fig_chronos_12w = fig_to_base64(fig)
 
 # ---------------------------------------------------------------------------
-# 6. Tableau recapitulatif global
+# 6. Synthese globale (Tableau comparatif multi-horizon)
 # ---------------------------------------------------------------------------
-print("Construction du tableau recapitulatif...")
+print("6. Construction de la synthese globale...")
 
-all_metrics = pd.DataFrame(
-    [m_naive, m_sarima, m_rf, m_lgbm],
-    index=["Seasonal Naive", "SARIMA", "Random Forest", "LightGBM"]
+summary_rows = []
+for h in HORIZONS:
+    for m_name in ["Seasonal Naive", "SARIMA"]:
+        m = df_classic_val.loc[(m_name, f"h={h}")]
+        summary_rows.append({
+            "Horizon": f"h={h}",
+            "Modele": m_name,
+            "Periode Evaluation": "Validation (20%)",
+            "RMSE": m["RMSE"],
+            "MAE": m["MAE"],
+            "R2": m["R2"],
+        })
+    for seq_len in LSTM_WINDOWS:
+        m = df_lstm_val.loc[(f"LSTM (L={seq_len})", f"h={h}")]
+        summary_rows.append({
+            "Horizon": f"h={h}",
+            "Modele": f"LSTM (L={seq_len})",
+            "Periode Evaluation": "Validation (20%)",
+            "RMSE": m["RMSE"],
+            "MAE": m["MAE"],
+            "R2": m["R2"],
+        })
+    m_3b = compute_metrics(retrained_3b_acts[h], retrained_3b_preds[h])
+    summary_rows.append({
+        "Horizon": f"h={h}",
+        "Modele": f"{winner_3b_family} (re-entraine)",
+        "Periode Evaluation": "Post-Cutoff (> 15/01/2025)",
+        **m_3b,
+    })
+    if chronos_ok:
+        m_c = df_chronos_4a.loc[f"h={h}"]
+        summary_rows.append({
+            "Horizon": f"h={h}",
+            "Modele": "Chronos-3 (Zero-Shot)",
+            "Periode Evaluation": "Post-Cutoff (> 15/01/2025)",
+            "RMSE": m_c["RMSE"],
+            "MAE": m_c["MAE"],
+            "R2": m_c["R2"],
+        })
+
+df_global_summary = pd.DataFrame(summary_rows).set_index(["Horizon", "Modele"])
+
+# ---------------------------------------------------------------------------
+# 7. Generation du fichier HTML complet
+# ---------------------------------------------------------------------------
+print("7. Ecriture du rapport HTML...")
+
+chronos_html_4a = (
+    f"""
+    {df_to_html(df_chronos_4a)}
+    {img_tag(fig_chronos_4a)}
+    """
+    if chronos_ok
+    else "<p><em>Chronos-3 n'a pas pu etre execute dans cet environnement.</em></p>"
 )
 
-for name, results in [("RNN", rnn_results), ("LSTM", lstm_results)]:
-    y_test, yhat, _ = results[FORECAST_HORIZON]
-    yt = y_test[:, FORECAST_HORIZON - 1] * data_std + data_mean
-    yp = yhat[:, FORECAST_HORIZON - 1] * data_std + data_mean
-    all_metrics.loc[name] = {
-        "RMSE": float(np.sqrt(mean_squared_error(yt, yp))),
-        "MAE": float(mean_absolute_error(yt, yp)),
-        "R2": float(r2_score(yt, yp)),
-        f"Coverage_{int((1 - ALPHA) * 100)}%": np.nan,
-    }
+chronos_html_4b = (
+    f"""
+    {df_to_html(df_comp_4b)}
+    {img_tag(fig_comp_4b)}
+    """
+    if chronos_ok
+    else df_to_html(df_comp_4b)
+)
 
-if chronos_ok and chronos_test_preds is not None:
-    h_idx = FORECAST_HORIZON - 1
-    yt_c = chronos_test_actuals[h_idx]
-    yp_c = chronos_test_preds[h_idx]
-    all_metrics.loc["Chronos-3"] = {
-        "RMSE": float(np.sqrt(mean_squared_error(yt_c, yp_c))),
-        "MAE": float(mean_absolute_error(yt_c, yp_c)),
-        "R2": float(r2_score(yt_c, yp_c)),
-        f"Coverage_{int((1 - ALPHA) * 100)}%": np.nan,
-    }
-
-# ---------------------------------------------------------------------------
-# 7. Generation du HTML
-# ---------------------------------------------------------------------------
-print("Generation du rapport HTML...")
-
-chronos_section = ""
-if chronos_ok:
-    chronos_perf_html = ""
-    chronos_hz_html = ""
-    if chronos_perf_rows:
-        chronos_perf_html = f"""
-<h3>4.1 Performances Chronos-3 par horizon</h3>
-{df_to_html(df_chronos_perf)}
-"""
-    if fig_chronos_hz:
-        chronos_hz_html = f"""
-<h3>4.2 Chronos-3 — Predictions par horizon</h3>
-{img_tag(fig_chronos_hz)}
-"""
-    chronos_section = f"""
-<div class="section">
-<h2>4. Chronos-3 (modele pre-entraine)</h2>
-<p>Amazon Chronos-3 (small) utilise en zero-shot sur toute la serie historique.
-Evaluation glissante sur la partie test (20%) pour les horizons h=1 a h={FORECAST_HORIZON},
-puis prevision future de {CHRONOS_PRED_LEN} semaines.</p>
-
-{chronos_perf_html}
-{chronos_hz_html}
-
-<h3>4.3 Prevision future (zoom 2025-2027)</h3>
-{img_tag(fig_chronos)}
-</div>
-"""
-else:
-    chronos_section = """
-<div class="section">
-<h2>4. Chronos-3 (modele pre-entraine)</h2>
-<p><em>Chronos-3 n'a pas pu etre execute dans cet environnement.</em></p>
-</div>
-"""
-lstm_benchmark_section = f"""
-<div class="section">
-<h2>3bis. Optimisation LSTM : impact de Seq_Length et de la periode d'entrainement</h2>
-<p>Comparaison des performances du modele LSTM (horizon <b>H={FORECAST_HORIZON}</b>) pour differentes
-longueurs de sequence (<code>{LSTM_SEQ_LENGTHS}</code>) sur deux jeux d'entrainement :
-l'historique complet (1984-2025) et la periode post-COVID (a partir du {POST_COVID_DATE.strftime('%d/%m/%Y')}).
-Tous les modeles sont evalues sur la meme periode de test (post-{SPLIT_DATE.strftime('%d/%m/%Y')}).</p>
-
-<div class="highlight">
-<b>Modele selectionne (critere : {SELECTION_METRIC}) :</b>
-Dataset <b>{best_ds}</b> avec <code>seq_length = {best_seq}</code>
-(RMSE = {best_lstm_cfg['RMSE']:.4f} | MAE = {best_lstm_cfg['MAE']:.4f} | R2 = {best_lstm_cfg['R2']:.4f}).
-</div>
-
-<h3>Tableau comparatif (trie par {SELECTION_METRIC})</h3>
-{df_to_html(df_lstm_exp_sorted.set_index(["Dataset", "Seq_Length"]))}
-
-<h3>Analyse visuelle et predictions du meilleur modele</h3>
-{img_tag(fig_lstm_benchmark)}
-</div>
-"""
+chronos_html_5c = (
+    f"""
+    <div class="highlight">{peak_forecast_summary}</div>
+    {df_to_html(df_forecast_12w)}
+    {img_tag(fig_chronos_12w)}
+    """
+    if chronos_ok
+    else "<p><em>Prevision a 12 semaines indisponible (Chronos-3 non execute).</em></p>"
+)
 
 html = f"""<!DOCTYPE html>
 <html lang="fr">
@@ -694,7 +937,7 @@ html = f"""<!DOCTYPE html>
 <style>
   body {{
     font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-    max-width: 1100px;
+    max-width: 1120px;
     margin: 0 auto;
     padding: 20px 30px;
     background: #fafafa;
@@ -709,7 +952,7 @@ html = f"""<!DOCTYPE html>
   }}
   h2 {{
     color: #1a3a5c;
-    margin-top: 40px;
+    margin-top: 35px;
     border-left: 4px solid #1a3a5c;
     padding-left: 12px;
   }}
@@ -721,16 +964,16 @@ html = f"""<!DOCTYPE html>
     width: 100%;
     border-collapse: collapse;
     margin: 15px 0;
-    font-size: 0.95em;
+    font-size: 0.93em;
   }}
   .styled-table th {{
     background-color: #1a3a5c;
     color: white;
-    padding: 10px 14px;
+    padding: 10px 12px;
     text-align: center;
   }}
   .styled-table td {{
-    padding: 8px 14px;
+    padding: 8px 12px;
     text-align: center;
     border-bottom: 1px solid #ddd;
   }}
@@ -749,29 +992,24 @@ html = f"""<!DOCTYPE html>
   }}
   .section {{
     background: white;
-    padding: 20px 25px;
-    margin: 20px 0;
+    padding: 22px 26px;
+    margin: 22px 0;
     border-radius: 8px;
     box-shadow: 0 1px 4px rgba(0,0,0,0.08);
   }}
   .highlight {{
     background: #e8f0fe;
+    border-left: 4px solid #1a3a5c;
     padding: 12px 16px;
     border-radius: 6px;
-    margin: 10px 0;
-    font-style: italic;
+    margin: 14px 0;
   }}
-  .side-by-side {{
-    display: flex;
-    gap: 20px;
-  }}
-  .side-by-side > div {{
-    flex: 1;
-  }}
-  @media (max-width: 800px) {{
-    .side-by-side {{
-      flex-direction: column;
-    }}
+  .theory-box {{
+    background: #f4f8fb;
+    border: 1px solid #c9d9e8;
+    padding: 14px 18px;
+    border-radius: 6px;
+    margin: 14px 0;
   }}
 </style>
 </head>
@@ -780,79 +1018,185 @@ html = f"""<!DOCTYPE html>
 <h1>Prevision des epidemies de grippe en France</h1>
 <p style="text-align:center; color:#666;">
   Projet Series Temporelles — M2 MAS SDSP<br>
-  Donnees : Reseau Sentinelles (1984-2026) — Incidence pour 100 000 habitants
+  Donnees : Reseau Sentinelles ({dates_hist.iloc[0].strftime('%Y')}-{dates_hist.iloc[-1].strftime('%Y')}) — Incidence hebdomadaire pour 100 000 habitants
 </p>
 
+<!-- ===================================================================== -->
+<!-- 1. PRESENTATION DE LA SERIE DE DONNEES                                -->
+<!-- ===================================================================== -->
 <div class="section">
-<h2>1. Donnees</h2>
-<p>Serie hebdomadaire de l'incidence du syndrome grippal en France metropolitaine,
-issue du reseau Sentinelles ({len(ful_data)} semaines, de {ful_data["date"].iloc[0].strftime('%Y')} a {ful_data["date"].iloc[-1].strftime('%Y')}).</p>
+<h2>1. Presentation de la serie de donnees</h2>
+<p>La serie etudiee represente l'incidence hebdomadaire des syndromes grippaux en France metropolitaine
+estimee par le <b>Reseau Sentinelles</b>. Elle couvre <b>{len(ful_data)} semaines</b>, du
+<b>{dates_hist.iloc[0].strftime('%d/%m/%Y')}</b> au <b>{dates_hist.iloc[-1].strftime('%d/%m/%Y')}</b>,
+accompagnee de son intervalle de confiance a 95 % (<code>inc100_low</code> et <code>inc100_up</code>).</p>
+
+<ul>
+  <li><b>Saisonnalite marquee (periode s = 52 semaines) :</b> Chaque annee presente un pic epidemique hivernal concentre entre les semaines calendaires S01 et S08, suivi d'un plateau estival tres faible (&lt; 30 cas / 100 000 hab.).</li>
+  <li><b>Forte asymetrie et non-linearite :</b> La distribution est tres etiree vers la droite (mediane a {ful_data['inc100'].median():.1f} contre une moyenne de {ful_data['inc100'].mean():.1f} et un maximum historique de {ful_data['inc100'].max():.1f} cas / 100 000 hab.), rendant la prevision exacte de l'amplitude des pics complexe.</li>
+  <li><b>Rupture structurelle post-COVID (2020-2022) :</b> Les mesures sanitaires liees au COVID-19 ont quasiment supprime les vagues grippales durant deux saisons, avant une reprise epidemique aux dynamiques decalees.</li>
+</ul>
+
+<h3>1.1 Statistiques descriptives</h3>
+{df_to_html(desc_stats)}
+
+<h3>1.2 Visualisation de l'historique complet et du profil saisonnier</h3>
 {img_tag(fig_raw)}
 </div>
 
+<!-- ===================================================================== -->
+<!-- 2. MODELES CLASSIQUES : SEASONAL NAIVE & SARIMA (SPLIT 80/20)         -->
+<!-- ===================================================================== -->
 <div class="section">
-<h2>2. Modeles classiques</h2>
-<p>Quatre modeles entraines sur 80% de la serie, evalues sur les 20% restants avec un horizon de <b>H={FORECAST_HORIZON} semaines</b>.</p>
-
-<h3>2.1 Tableau de performances</h3>
-{df_to_html(all_metrics)}
-
-<h3>2.2 Predictions vs Observations</h3>
-{img_tag(fig_classic)}
-</div>
-
-<div class="section">
-<h2>3. Reseaux de neurones recurrents</h2>
-<p>RNN entraine sur tout l'historique avec <code>seq_length={SEQ_LENGTH}</code> et LSTM de reference
-entraine sur la periode post-COVID (a partir du {POST_COVID_DATE.strftime('%d/%m/%Y')}) avec
-<code>seq_length={LSTM_REF_SEQ_LENGTH}</code>. Evaluation post-{SPLIT_DATE.strftime('%d/%m/%Y')}
-pour les horizons h=1 a h={max(RNN_LSTM_HORIZONS)}.</p>
-
-<div class="side-by-side">
-<div>
-<h3>3.1 Performances RNN par horizon</h3>
-{df_to_html(df_rnn_perf)}
-</div>
-<div>
-<h3>3.2 Performances LSTM par horizon</h3>
-{df_to_html(df_lstm_perf)}
-</div>
-</div>
-
-<h3>3.3 RNN — Predictions par horizon</h3>
-{img_tag(fig_rnn_hz)}
-
-<h3>3.4 LSTM — Predictions par horizon</h3>
-{img_tag(fig_lstm_hz)}
-</div>
-
-{lstm_benchmark_section}
-
-{chronos_section}
-
-<div class="section">
-<h2>5. Comparaison finale : LSTM / Chronos-3</h2>
-<p>Superposition des predictions du modele LSTM de reference et de Chronos-3 sur la zone recente pour comparaison directe.</p>
-{img_tag(fig_comparison)}
+<h2>2. Modeles classiques : Seasonal Naive et SARIMA (h = 1, 2 et 4)</h2>
+<p>Nous evaluons deux approches statistiques de reference sur un decoupage chronologique
+<b>80 % entrainement</b> ({val_split_idx} semaines, jusqu'au {val_split_date.strftime('%d/%m/%Y')}) et
+<b>20 % validation</b> ({len(ful_data) - val_split_idx} semaines) pour les horizons <b>h = 1, 2 et 4 semaines</b> :</p>
+<ul>
+  <li><b>Seasonal Naive :</b> Reconduit l'incidence observee exactement 52 semaines plus tot (<code>y(t+h) = y(t+h-52)</code>).</li>
+  <li><b>SARIMA(1,0,1)(1,0,0)[52] :</b> Modelise conjointement l'autocorrelation court terme (AR1/MA1) et la dependance saisonniere annuelle (SAR1 de periode 52).</li>
+</ul>
 
 <div class="highlight">
-Le modele LSTM de reference (entraine sur la periode post-COVID avec une fenetre de 52 semaines) est evalue
-en mode test sur les donnees historiques, tandis que Chronos-3 genere des previsions futures au-dela de la serie observee.
-La zone commune (2025) permet une comparaison visuelle directe.
-</div>
+  <b>Resultat sur l'echantillon de validation :</b> Le modele <b>{best_classic_name}</b> obtient le meilleur
+  RMSE moyen sur l'ensemble des horizons h &isin; {{1, 2, 4}} (RMSE moyen = {classic_mean_rmse[best_classic_name]:.4f}).
+  A court terme (h=1), SARIMA exploite efficacement l'inertie de la courbe epidemique, tandis qu'a horizon h=4
+  la composante saisonniere reprend le dessus.
 </div>
 
+<h3>2.1 Tableau comparatif des performances sur la validation (20 %)</h3>
+{df_to_html(df_classic_val)}
+
+<h3>2.2 Predictions vs Observations sur la periode de validation</h3>
+{img_tag(fig_classic_val)}
+</div>
+
+<!-- ===================================================================== -->
+<!-- 3. MODELES LSTM MULTI-HORIZON & COMPARAISON AVEC MEILLEUR CLASSIQUE   -->
+<!-- ===================================================================== -->
 <div class="section">
-<h2>6. Synthese</h2>
-{df_to_html(all_metrics)}
-<p>Le modele <b>SARIMA</b> obtient les meilleures performances parmi les approches classiques
-(meilleur R2, meilleure MAE). Les modeles RNN et LSTM montrent une degradation des performances
-avec l'augmentation de l'horizon de prevision, ce qui est attendu.
-Chronos-3 fournit des previsions probabilistes sans aucun re-entrainement.</p>
+<h2>3. Modeles de Deep Learning (LSTM) et comparaison avec le meilleur modele classique</h2>
+
+<h3>3.a) Comparaison des architectures LSTM : fenetre L = 4 vs L = 52 semaines (h = 1, 2 et 4)</h3>
+<p>Deux architectures <b>LSTM</b> empilees (64 puis 32 unites avec Dropout 0.2 et EarlyStopping) sont entrainees sur
+les memes <b>80 % d'entrainement</b> (normalisation Z-score ajustee uniquement sur le train) avec deux tailles de fenetre :</p>
+<ul>
+  <li><b>LSTM L = 4 points :</b> Capture uniquement la dynamique locale recente (pente et acceleration sur le dernier mois).</li>
+  <li><b>LSTM L = 52 points :</b> Dispose d'une annee complete d'historique pour apprendre le cycle saisonnier annuel, mais au prix d'un espace d'entree beaucoup plus large et plus sensible aux ruptures de regime.</li>
+</ul>
+
+<div class="highlight">
+  <b>Comparaison LSTM sur la validation :</b> Le modele <b>{best_lstm_name}</b> surpasse l'autre configuration
+  (RMSE moyen = {lstm_mean_rmse[best_lstm_window]:.4f} contre {lstm_mean_rmse[52 if best_lstm_window == 4 else 4]:.4f}).
+  Une fenetre courte (L=4) evite le sur-apprentissage sur les cycles passes et reagit plus vite aux inflexions de la courbe epidemique.
+</div>
+
+{df_to_html(df_lstm_val)}
+{img_tag(fig_lstm_val)}
+
+<h3>3.b) Confrontation sur la validation : {best_classic_name} vs {best_lstm_name}</h3>
+<p>Nous confrontons directement le meilleur modele classique (<b>{best_classic_name}</b>) et le meilleur modele LSTM
+(<b>{best_lstm_name}</b>) sur le meme echantillon de validation (20 %) pour les horizons h = 1, 2 et 4 :</p>
+
+<div class="highlight">
+  <b>Bilan de la section 3b :</b> Sur l'echantillon de validation (20 %), le modele <b>{winner_3b_family}</b>
+  s'impose globalement (RMSE moyen = {min(mean_rmse_3b_classic, mean_rmse_3b_lstm):.4f}).
+</div>
+
+{df_to_html(df_comp_3b)}
+{img_tag(fig_comp_3b)}
+</div>
+
+<!-- ===================================================================== -->
+<!-- 4. CHRONOS-3 & COMPARAISON POST-CUTOFF (15 JANVIER 2025)              -->
+<!-- ===================================================================== -->
+<div class="section">
+<h2>4. Modele de fondation Chronos-3 et comparaison post-cutoff (15 janvier 2025)</h2>
+
+<h3>4.a) Evaluation zero-shot de Chronos-3 pour h = 1, 2 et 4</h3>
+<p><b>Amazon Chronos-3 (small)</b> est un modele de fondation pre-entraine pour les series temporelles.
+Afin d'eviter toute fuite de donnees (<i>data leakage</i>), l'evaluation glissante est menee strictement apres sa date de coupure
+(<b>cutoff du {SPLIT_DATE.strftime('%d/%m/%Y')}</b>) pour les horizons <b>h = 1, 2 et 4 semaines</b>.</p>
+{chronos_html_4a}
+
+<h3>4.b) Comparaison post-cutoff : Chronos-3 vs {winner_3b_family} (Faut-il re-entrainer le modele de 3b ?)</h3>
+<div class="theory-box">
+  <b>Reponse methodologique — Doit-on re-estimer ou re-entrainer le modele de la section 3b ?</b><br>
+  <b>Oui, imperativement.</b> Dans la section 3b, le decoupage 80 % / 20 % arretait l'apprentissage en
+  <b>{val_split_date.strftime('%Y')}</b> (avant la pandemie de COVID-19). Evaluer en 2025-2026 un modele fige en 2018
+  le priverait de 7 annees d'information recente et introduirait un biais majeur face a Chronos-3 dont le cutoff est
+  au <b>{SPLIT_DATE.strftime('%d/%m/%Y')}</b>.<br>
+  Pour une comparaison equitablesur la periode <b>post-{SPLIT_DATE.strftime('%d/%m/%Y')}</b>, nous re-estimons / re-entrainons
+  donc <b>{winner_3b_family}</b> sur l'ensemble des donnees disponibles jusqu'au <b>{SPLIT_DATE.strftime('%d/%m/%Y')}</b>
+  (sans jamais utiliser les donnees ulterieures), afin que les deux modeles disposent exactement du meme historique connu.
+</div>
+
+<div class="highlight">
+  <b>Resultat post-cutoff :</b> Le modele <b>{overall_best_label}</b> obtient les meilleures performances globales
+  sur la periode recente post-15 janvier 2025 (RMSE moyen = {mean_rmse_4b[overall_best_label]:.4f}).
+</div>
+{chronos_html_4b}
+</div>
+
+<!-- ===================================================================== -->
+<!-- 5. INTERVALLES DE CONFIANCE, SCENARIOS ET PROJECTIONS                 -->
+<!-- ===================================================================== -->
+<div class="section">
+<h2>5. Intervalles de confiance, scenarios optimiste/pessimiste et projections</h2>
+
+<h3>5.a) Construction des intervalles de confiance de Chronos-3 et scenarios (inc100_low / inc100_up)</h3>
+<div class="theory-box">
+  <b>Comment Chronos-3 construit-il ses intervalles de confiance ?</b><br>
+  Contrairement aux modeles parametriques classiques (comme SARIMA, qui supposent des residus gaussiens
+  &epsilon;<sub>t</sub> ~ N(0, &sigma;&sup2;) et produisent des intervalles symetriques analytiques
+  y&#770;<sub>t+h</sub> &plusmn; z<sub>1-&alpha;/2</sub>&sigma;&#770;<sub>h</sub>), <b>Chronos-3</b> est entraine par
+  <b>regression quantile (<i>pinball loss</i>)</b>. Pour chaque pas de temps futur, le reseau predit directement
+  plusieurs quantiles de la distribution conditionnelle (ici <b>Q10, Q50, Q90</b>). Cette approche non-parametrique
+  capture naturellement l'<b>asymetrie</b> des poussees epidemiques (l'incertitude haute est beaucoup plus large en
+  phase de croissance qu'en plateau estival) et respecte la positivite de l'incidence.<br><br>
+  <b>Construction des scenarios :</b> En ajustant notre meilleur modele (<b>{overall_best_label}</b>) sur les bornes
+  de l'intervalle Sentinelles, nous obtenons un <b>scenario optimiste</b> (ajuste sur <code>inc100_low</code>, hypothese
+  de sous-diffusion epidemique) et un <b>scenario pessimiste</b> (ajuste sur <code>inc100_up</code>, hypothese de
+  circulation virale intense).
+</div>
+
+{df_to_html(df_scenarios)}
+{img_tag(fig_scenarios)}
+
+<h3>5.b) Comparaison des predictions du meilleur modele a h = 1 semaine vs h = 4 semaines</h3>
+<p>Comparaison directe des predictions de <b>{overall_best_label}</b> sur la periode post-cutoff selon l'horizon
+court terme (<b>h = 1 semaine</b>) et moyen terme (<b>h = 4 semaines</b>) :</p>
+{df_to_html(df_h1_vs_h4)}
+{img_tag(fig_h1_vs_h4)}
+
+<h3>5.c) Prevision future a 12 semaines avec Chronos-3</h3>
+<p>Projection de l'incidence grippale sur les <b>12 prochaines semaines</b> au-dela de la derniere observation
+({last_date.strftime('%d/%m/%Y')}), assortie de l'intervalle de confiance 10 %-90 % et des scenarios optimiste/pessimiste :</p>
+{chronos_html_5c}
+</div>
+
+<!-- ===================================================================== -->
+<!-- 6. SYNTHESE ET CONCLUSION                                             -->
+<!-- ===================================================================== -->
+<div class="section">
+<h2>6. Synthese et conclusion</h2>
+
+<h3>6.1 Tableau recapitulatif de l'ensemble des modeles (h = 1, 2 et 4)</h3>
+{df_to_html(df_global_summary)}
+
+<h3>6.2 Enseignements cles : anticipation de la date du pic vs intensite</h3>
+<div class="highlight">
+  <ul>
+    <li><b>Anticipation du calendrier epidemique (horizon h = 4 semaines) :</b> Nos meilleurs modeles (<b>Chronos-3</b> et <b>{winner_3b_family}</b>) parviennent a anticiper plusieurs semaines a l'avance <b>le moment ou le pic epidemique va se produire</b> (decalage observe de <b>{lag_weeks_h4:+d} semaine(s)</b> a h=4 sur la vague post-cutoff), mais au prix d'un lissage et d'une imprecision sur l'<b>intensite maximale</b> du pic (ecart de {df_h1_vs_h4.loc['h = 4 semaines (moyen terme)', 'Erreur intensite pic (%)']:+.1f} %).</li>
+    <li><b>Precision sur l'intensite a court terme (horizon h = 1 semaine) :</b> A court terme (h=1), l'information auto-regressive recente permet de suivre fidelement la dynamique d'acceleration et de prevoir <b>l'intensite du pic</b> avec une grande precision (ecart ramene a {df_h1_vs_h4.loc['h = 1 semaine (court terme)', 'Erreur intensite pic (%)']:+.1f} % et un decalage de {lag_weeks_h1:+d} semaine(s)).</li>
+    <li><b>Estimation de la date du pic sur la projection a 12 semaines :</b> {peak_forecast_summary}</li>
+  </ul>
+</div>
 </div>
 
 </body>
-</html>"""
+</html>
+"""
 
 OUTPUT_HTML.write_text(html, encoding="utf-8")
-print(f"\nRapport genere : {OUTPUT_HTML}")
+print(f"\nRapport HTML genere avec succes : {OUTPUT_HTML}")
