@@ -1033,8 +1033,7 @@ accompagnee de son intervalle de confiance a 95 % (<code>inc100_low</code> et <c
 
 <ul>
   <li><b>Saisonnalite marquee (periode s = 52 semaines) :</b> Chaque annee presente un pic epidemique hivernal concentre entre les semaines calendaires S01 et S08, suivi d'un plateau estival tres faible (&lt; 30 cas / 100 000 hab.).</li>
-  <li><b>Forte asymetrie et non-linearite :</b> La distribution est tres etiree vers la droite (mediane a {ful_data['inc100'].median():.1f} contre une moyenne de {ful_data['inc100'].mean():.1f} et un maximum historique de {ful_data['inc100'].max():.1f} cas / 100 000 hab.), rendant la prevision exacte de l'amplitude des pics complexe.</li>
-  <li><b>Rupture structurelle post-COVID (2020-2022) :</b> Les mesures sanitaires liees au COVID-19 ont quasiment supprime les vagues grippales durant deux saisons, avant une reprise epidemique aux dynamiques decalees.</li>
+  <li><b>Changements post-COVID (2020-2022) :</b> Les mesures sanitaires liees au COVID-19 ont quasiment supprime les vagues grippales durant deux saisons, avant une reprise epidemique aux dynamiques decalees.</li>
 </ul>
 
 <h3>1.1 Statistiques descriptives</h3>
@@ -1049,7 +1048,7 @@ accompagnee de son intervalle de confiance a 95 % (<code>inc100_low</code> et <c
 <!-- ===================================================================== -->
 <div class="section">
 <h2>2. Modeles classiques : Seasonal Naive et SARIMA (h = 1, 2 et 4)</h2>
-<p>Nous evaluons deux approches statistiques de reference sur un decoupage chronologique
+<p>Parmis les différentes méthodes testées, nous avons sélectionné deux approches statistiques qui nous serviront de référence sur un decoupage chronologique
 <b>80 % entrainement</b> ({val_split_idx} semaines, jusqu'au {val_split_date.strftime('%d/%m/%Y')}) et
 <b>20 % validation</b> ({len(ful_data) - val_split_idx} semaines) pour les horizons <b>h = 1, 2 et 4 semaines</b> :</p>
 <ul>
@@ -1081,8 +1080,8 @@ accompagnee de son intervalle de confiance a 95 % (<code>inc100_low</code> et <c
 <p>Deux architectures <b>LSTM</b> empilees (64 puis 32 unites avec Dropout 0.2 et EarlyStopping) sont entrainees sur
 les memes <b>80 % d'entrainement</b> (normalisation Z-score ajustee uniquement sur le train) avec deux tailles de fenetre :</p>
 <ul>
-  <li><b>LSTM L = 4 points :</b> Capture uniquement la dynamique locale recente (pente et acceleration sur le dernier mois).</li>
-  <li><b>LSTM L = 52 points :</b> Dispose d'une annee complete d'historique pour apprendre le cycle saisonnier annuel, mais au prix d'un espace d'entree beaucoup plus large et plus sensible aux ruptures de regime.</li>
+  <li><b>LSTM L = 4 points :</b> Capture uniquement la dynamique locale recente.</li>
+  <li><b>LSTM L = 52 points :</b> Dispose d'une annee complete d'historique pour apprendre le cycle saisonnier annuel.</li>
 </ul>
 
 <div class="highlight">
@@ -1115,17 +1114,12 @@ les memes <b>80 % d'entrainement</b> (normalisation Z-score ajustee uniquement s
 
 <h3>4.a) Evaluation zero-shot de Chronos-3 pour h = 1, 2 et 4</h3>
 <p><b>Amazon Chronos-3 (small)</b> est un modele de fondation pre-entraine pour les series temporelles.
-Afin d'eviter toute fuite de donnees (<i>data leakage</i>), l'evaluation glissante est menee strictement apres sa date de coupure
+Afin d'eviter toute fuite de donnees, l'evaluation glissante est menee apres sa date de coupure
 (<b>cutoff du {SPLIT_DATE.strftime('%d/%m/%Y')}</b>) pour les horizons <b>h = 1, 2 et 4 semaines</b>.</p>
 {chronos_html_4a}
 
-<h3>4.b) Comparaison post-cutoff : Chronos-3 vs {winner_3b_family} (Faut-il re-entrainer le modele de 3b ?)</h3>
+<h3>4.b) Comparaison post-cutoff : Chronos-3 vs {winner_3b_family} </h3>
 <div class="theory-box">
-  <b>Reponse methodologique — Doit-on re-estimer ou re-entrainer le modele de la section 3b ?</b><br>
-  <b>Oui, imperativement.</b> Dans la section 3b, le decoupage 80 % / 20 % arretait l'apprentissage en
-  <b>{val_split_date.strftime('%Y')}</b> (avant la pandemie de COVID-19). Evaluer en 2025-2026 un modele fige en 2018
-  le priverait de 7 annees d'information recente et introduirait un biais majeur face a Chronos-3 dont le cutoff est
-  au <b>{SPLIT_DATE.strftime('%d/%m/%Y')}</b>.<br>
   Pour une comparaison equitablesur la periode <b>post-{SPLIT_DATE.strftime('%d/%m/%Y')}</b>, nous re-estimons / re-entrainons
   donc <b>{winner_3b_family}</b> sur l'ensemble des donnees disponibles jusqu'au <b>{SPLIT_DATE.strftime('%d/%m/%Y')}</b>
   (sans jamais utiliser les donnees ulterieures), afin que les deux modeles disposent exactement du meme historique connu.
@@ -1157,7 +1151,8 @@ Afin d'eviter toute fuite de donnees (<i>data leakage</i>), l'evaluation glissan
   <b>Construction des scenarios :</b> En ajustant notre meilleur modele (<b>{overall_best_label}</b>) sur les bornes
   de l'intervalle Sentinelles, nous obtenons un <b>scenario optimiste</b> (ajuste sur <code>inc100_low</code>, hypothese
   de sous-diffusion epidemique) et un <b>scenario pessimiste</b> (ajuste sur <code>inc100_up</code>, hypothese de
-  circulation virale intense).
+  circulation virale intense). En regardanbt les résultats obtenus, les scénarios optimiste et péssimiste sont très proche
+  du scénario moyen, les résultats sont donc peu pertients.
 </div>
 
 {df_to_html(df_scenarios)}
@@ -1187,9 +1182,20 @@ court terme (<b>h = 1 semaine</b>) et moyen terme (<b>h = 4 semaines</b>) :</p>
 <h3>6.2 Enseignements cles : anticipation de la date du pic vs intensite</h3>
 <div class="highlight">
   <ul>
-    <li><b>Anticipation du calendrier epidemique (horizon h = 4 semaines) :</b> Nos meilleurs modeles (<b>Chronos-3</b> et <b>{winner_3b_family}</b>) parviennent a anticiper plusieurs semaines a l'avance <b>le moment ou le pic epidemique va se produire</b> (decalage observe de <b>{lag_weeks_h4:+d} semaine(s)</b> a h=4 sur la vague post-cutoff), mais au prix d'un lissage et d'une imprecision sur l'<b>intensite maximale</b> du pic (ecart de {df_h1_vs_h4.loc['h = 4 semaines (moyen terme)', 'Erreur intensite pic (%)']:+.1f} %).</li>
-    <li><b>Precision sur l'intensite a court terme (horizon h = 1 semaine) :</b> A court terme (h=1), l'information auto-regressive recente permet de suivre fidelement la dynamique d'acceleration et de prevoir <b>l'intensite du pic</b> avec une grande precision (ecart ramene a {df_h1_vs_h4.loc['h = 1 semaine (court terme)', 'Erreur intensite pic (%)']:+.1f} % et un decalage de {lag_weeks_h1:+d} semaine(s)).</li>
-    <li><b>Estimation de la date du pic sur la projection a 12 semaines :</b> {peak_forecast_summary}</li>
+    <li><b>Anticipation du calendrier epidemique (horizon h = 4 semaines) :</b> Nos meilleurs modeles (<b>Chronos-3</b> et
+    <b>{winner_3b_family}</b>) parviennent a anticiper plusieurs semaines a l'avance <b> un pic epidemique </b>
+    (decalage observe de <b>{lag_weeks_h4:+d} semaine(s)</b> a h=4 sur la vague post-cutoff), mais au prix d'un lissage et d'une imprecision sur
+    l'<b>intensite maximale</b> du pic (ecart de {df_h1_vs_h4.loc['h = 4 semaines (moyen terme)', 'Erreur intensite pic (%)']:+.1f} %).
+    De plus on remarque un phénomène : plus on fait une prédiction éloignée dans le futur, plus on a un retard, un lag entre le vrai pic
+    et le pic de la prédiction. Pour aller plus loin il faudrait investiguer sur l'origne de ce phénomène et voir s'il est possible de le corriger.</li>
+
+    <li><b>Precision sur l'intensite a court terme (horizon h = 1 semaine) :</b> A court terme (h=1), l'information auto-regressive
+    recente permet de suivre fidelement la dynamique d'acceleration et de prevoir <b>l'intensite du pic</b> avec une grande precision
+    (ecart ramene a {df_h1_vs_h4.loc['h = 1 semaine (court terme)', 'Erreur intensite pic (%)']:+.1f} % et un decalage de {lag_weeks_h1:+d}
+    semaine(s)).</li>
+
+    <li><b>Estimation de la date du pic sur la projection a 12 semaines :</b> {peak_forecast_summary}. Pour analyser la pertinence de ce résultat,
+    On pourrait essayer de comparer cette date avec les pics épidémiques passés.</li>
   </ul>
 </div>
 </div>
